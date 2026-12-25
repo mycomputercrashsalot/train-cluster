@@ -1,0 +1,40 @@
+# a wishlist cluster: two gpu boxes, a mac, a phone that cannot join.
+# copy to cluster.toml, edit, then:
+#   python3 train_cluster.py --spec cluster.toml --validate
+#   python3 train_cluster.py --spec cluster.toml --launch --steps 20
+
+[[node]]
+host = "mi300x-box"        # ssh alias from ~/.ssh/config
+transport = "ssh"
+backend = "rocm"           # amd gpus, rccl collective
+world = 8                  # one worker per gpu
+dir = "/opt/train-cluster" # where this repo lives on that machine
+
+[[node]]
+host = "h100-box"
+transport = "ssh"
+backend = "cuda"           # nvidia gpus, nccl collective
+world = 8
+dir = "/opt/train-cluster"
+
+[[node]]
+host = "mac-ultra"         # a high tier: weight measured, or set manually
+transport = "ssh"
+backend = "mps"            # apple silicon gpu; grads stage through cpu
+world = 1
+dir = "/Users/me/train-cluster"
+
+[[node]]
+host = "intel-mac"         # the potato tier
+transport = "ssh"
+backend = "cpu"
+world = 1
+dir = "/Users/me/train-cluster"
+# weight = 0.25            # optional: override the measured weight
+
+[[node]]
+host = "my-phone"
+transport = "ssh"
+backend = "android"        # honestly reported ineligible by --validate
+world = 1
+dir = "/data/local/tmp"
