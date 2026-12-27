@@ -58,6 +58,18 @@ The selftest proves the pipeline's losses and gradients equal a
 single-process run, and that overlapping the stages beats running them
 serially.
 
+Sharded mode (mode = "sharded"): the optimizer becomes a service whose
+shard workers can be python/numpy or go (crosslang/optimizer_worker.go,
+standard library only) — different languages serving shards of one
+AdamW in the same job. Rank processes on any devices push weighted
+float32 gradients over a versioned wire protocol and pull updated
+weights: no torch.distributed, no collective, no shared backend, which
+is what lets hardware that cannot share a collective still train
+together. The selftest proves the shard math equals torch AdamW in both
+languages, that a python+go service with cpu+mps ranks and unequal
+batches trains exactly like the monolith, and that a SIGKILLed go
+worker mid-run recovers with losses equal to the no-death run.
+
 Usage:
     python3 train_cluster.py --spec cluster.toml --validate
     python3 train_cluster.py --spec cluster.toml --launch --steps 20
@@ -103,10 +115,14 @@ def parse_spec(path: str):
         "mode": spec.get("mode", "dp"),
         "micro_batches": int(spec.get("micro_batches", 4)),
         "stages": [],
+        "opt_workers": [],
+        "ranks": [],
     }
-    if extra["mode"] not in ("dp", "pipeline", "pipeline-cluster"):
-        raise SystemExit(f"ERROR: mode must be dp, pipeline or "
-                         f"pipeline-cluster, got '{extra['mode']}'")
+    if extra["mode"] not in ("dp", "pipeline", "pipeline-cluster",
+                             "sharded"):
+        raise SystemExit(f"ERROR: mode must be dp, pipeline, "
+                         f"pipeline-cluster or sharded, got "
+                         f"'{extra['mode']}'")
     for i, st in enumerate(spec.get("stage", [])):
         stage = {"device": st.get("device", "cpu"),
                  "layers": int(st.get("layers", 1)),
@@ -120,6 +136,25 @@ def parse_spec(path: str):
             and not extra["stages"]:
         raise SystemExit("ERROR: pipeline modes need [[stage]] blocks "
                          "(device + layers per stage)")
+    for i, w in enumerate(spec.get("opt_worker", [])):
+        extra["opt_workers"].append(
+            {"lang": w.get("lang", "python")})
+    for i, r in enumerate(spec.get("rank", [])):
+        extra["ranks"].append(
+            {"device": r.get("device", "cpu"),
+             "batch": int(r.get("batch", 4)),
+             "weight": r.get("weight")})
+    if extra["mode"] == "sharded":
+        if not extra["opt_workers"]:
+            raise SystemExit("ERROR: sharded mode needs [[opt_worker]] "
+                             "blocks (lang = python or go)")
+        if not extra["ranks"]:
+            raise SystemExit("ERROR: sharded mode needs [[rank]] blocks "
+                             "(device + batch)")
+        for i, w in enumerate(extra["opt_workers"]):
+            if w["lang"] not in ("python", "go"):
+                raise SystemExit(f"ERROR: opt_worker {i}: lang must be "
+                                 f"python or go")
     nodes = spec.get("node", [])
     if not nodes and extra["mode"] == "dp":
         raise SystemExit("ERROR: spec has no [[node]] entries")
@@ -844,6 +879,261 @@ def _frame_recv(sock):
     return hdr, tensors
 
 
+OPT_PROTOCOL = 1
+"""The optimizer-service protocol version. every connection opens with
+a hello carrying its version; mismatches are refused with the reason —
+stages and optimizer workers from different checkouts must never guess
+at each other's frames."""
+
+
+def _frame_send_np(sock, header: dict, tensors: list):
+    """_frame_send for numpy arrays (the optimizer service is numpy-
+    only by design: no torch, no vendor stack on the optimizer node)."""
+    import numpy as np
+
+    metas = []
+    body = b""
+    for t in tensors:
+        arr = np.ascontiguousarray(t, dtype=np.float32)
+        metas.append(["f4", list(arr.shape)])
+        body += arr.tobytes()
+    hdr = dict(header)
+    hdr["tensors"] = metas
+    sock.sendall(json.dumps(hdr).encode() + b"\n" + body)
+
+
+def _frame_recv_np(sock):
+    """-> (header, numpy tensors) or (None, None) on clean close."""
+    line = b""
+    while not line.endswith(b"\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            return None, None
+        line += chunk
+    hdr = json.loads(line)
+
+    import numpy as np
+
+    def _nbytes(dt, shape):
+        n = 1
+        for d in shape:
+            n *= d
+        return n * (8 if dt == "i8" else 4)
+
+    need = sum(_nbytes(dt, sh) for dt, sh in hdr.get("tensors", []))
+    buf = b""
+    while len(buf) < need:
+        chunk = sock.recv(need - len(buf))
+        if not chunk:
+            raise ConnectionError("peer closed mid-frame")
+        buf += chunk
+    out = []
+    off = 0
+    for dt, shape in hdr.get("tensors", []):
+        n = _nbytes(dt, shape) // (8 if dt == "i8" else 4)
+        npdt = np.int64 if dt == "i8" else np.float32
+        out.append(np.frombuffer(buf, dtype=npdt, count=n,
+                                 offset=off).copy().reshape(shape))
+        off += n * (8 if dt == "i8" else 4)
+    return hdr, out
+
+
+def optimizer_worker_main(args):
+    """One shard-serving node of a distributed AdamW, in PURE NUMPY —
+    no torch, no vendor stack. Any hardware that can produce float32
+    gradients (cuda, rocm, npu, mps, cpu — from any language) can drive
+    it: the wire is a json header + little-endian f4 bytes, and the
+    ranks need no collective at all, they just push. Ranks push
+    weighted gradients (weight = batch size); the weighted mean over
+    ranks is exactly the global-batch mean gradient. Pushes accumulate
+    until step; step applies torch-AdamW-identical math (decoupled
+    weight decay, bias-corrected moments) and zeroes the accumulator.
+    Concurrent connections are served (ranks push in parallel)."""
+    import socket as _socket
+    import threading
+
+    import numpy as np
+
+    shards = {}  # shard id -> state dict
+    step_count = [0]
+    lock = threading.Lock()
+
+    def _adamw(sh, lr, wd):
+        st = step_count[0]
+        if sh["wsum"] > 0:
+            g = sh["acc"] / sh["wsum"]
+        else:
+            g = np.zeros_like(sh["p"])
+        sh["m"] = sh["m"] * 0.9 + g * 0.1
+        sh["v"] = sh["v"] * 0.999 + g * g * 0.001
+        mhat = sh["m"] / (1.0 - 0.9 ** st)
+        vhat = sh["v"] / (1.0 - 0.999 ** st)
+        sh["p"] = sh["p"] * (1.0 - lr * wd) \
+            - lr * (mhat / (np.sqrt(vhat) + 1e-8))
+        sh["acc"] = np.zeros_like(sh["p"])
+        sh["wsum"] = 0.0
+
+    def serve(conn):
+        try:
+            while True:
+                hdr, tensors = _frame_recv_np(conn)
+                if hdr is None:
+                    return
+                op = hdr["op"]
+                with lock:
+                    if op == "hello":
+                        theirs = hdr.get("protocol")
+                        if theirs != OPT_PROTOCOL:
+                            _frame_send_np(conn, {
+                                "error": f"protocol mismatch: this "
+                                f"worker speaks {OPT_PROTOCOL}, the "
+                                f"client speaks {theirs}"}, [])
+                            continue
+                        _frame_send_np(conn, {
+                            "ok": True, "protocol": OPT_PROTOCOL,
+                            "runtime": f"numpy {np.__version__}",
+                            "lang": "python"}, [])
+                    elif op == "shard":
+                        sid = int(hdr["shard"])
+                        p = tensors[0].astype(np.float32).copy()
+                        shards[sid] = {
+                            "p": p, "m": np.zeros_like(p),
+                            "v": np.zeros_like(p),
+                            "acc": np.zeros_like(p), "wsum": 0.0}
+                        _frame_send_np(conn, {"ok": True}, [])
+                    elif op == "push":
+                        sid = int(hdr["shard"])
+                        w = float(hdr["weight"])
+                        if sid not in shards:
+                            _frame_send_np(conn, {
+                                "error": f"shard {sid} is not "
+                                f"assigned to this worker (has "
+                                f"{sorted(shards)})"}, [])
+                            continue
+                        sh = shards[sid]
+                        g = tensors[0].astype(np.float32)
+                        sh["acc"] += w * g
+                        sh["wsum"] += w
+                        _frame_send_np(conn, {"ok": True}, [])
+                    elif op == "step":
+                        lr = float(hdr.get("lr", 1e-4))
+                        wd = float(hdr.get("wd", 0.01))
+                        step_count[0] += 1
+                        for sh in shards.values():
+                            _adamw(sh, lr, wd)
+                        ids = sorted(shards)
+                        _frame_send_np(conn, {
+                            "shards": ids,
+                            "step": step_count[0]},
+                            [shards[i]["p"] for i in ids])
+                    elif op == "params":
+                        ids = sorted(shards)
+                        _frame_send_np(conn, {"shards": ids},
+                                       [shards[i]["p"] for i in ids])
+                    elif op == "zero":
+                        # a retried step must not double-count pushes
+                        # that already landed on surviving workers
+                        for sh in shards.values():
+                            sh["acc"] = np.zeros_like(sh["p"])
+                            sh["wsum"] = 0.0
+                        _frame_send_np(conn, {"ok": True}, [])
+                    elif op == "get":
+                        ids = sorted(shards)
+                        out = []
+                        for i in ids:
+                            out += [shards[i]["p"], shards[i]["m"],
+                                    shards[i]["v"]]
+                        _frame_send_np(conn, {
+                            "shards": ids,
+                            "step": step_count[0]}, out)
+                    elif op == "set":
+                        step_count[0] = int(hdr.get("step", 0))
+                        ids = sorted(shards)
+                        for k, i in enumerate(ids):
+                            shards[i]["p"] = \
+                                tensors[3 * k].copy()
+                            shards[i]["m"] = \
+                                tensors[3 * k + 1].copy()
+                            shards[i]["v"] = \
+                                tensors[3 * k + 2].copy()
+                            shards[i]["acc"] = \
+                                np.zeros_like(shards[i]["p"])
+                            shards[i]["wsum"] = 0.0
+                        _frame_send_np(conn, {"ok": True}, [])
+                    else:
+                        _frame_send_np(conn, {
+                            "error": f"unknown op {op!r}"}, [])
+        except (ConnectionError, BrokenPipeError, OSError):
+            return
+
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv.bind((args.opt_bind, int(args.opt_port)))
+    srv.listen(8)
+    print(f"[opt {args.opt_index}] numpy optimizer worker, protocol "
+          f"{OPT_PROTOCOL}, port {args.opt_port}", flush=True)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=serve, args=(conn,),
+                         daemon=True).start()
+
+
+class OptShardClient:
+    """Drives one optimizer worker. hello enforces the protocol
+    version — a version mismatch raises with the worker's reason."""
+
+    def __init__(self, host, port, protocol=OPT_PROTOCOL):
+        import socket as _socket
+        self.sock = _socket.create_connection((host, int(port)),
+                                              timeout=30)
+        self.sock.settimeout(None)
+        self.host, self.port = host, int(port)
+        hdr = self._call({"op": "hello", "protocol": protocol}, [])
+        if "error" in hdr:
+            self.sock.close()
+            raise ConnectionError(
+                f"optimizer worker {host}:{port}: {hdr['error']}")
+
+    def _call(self, header, tensors):
+        _frame_send_np(self.sock, header, tensors)
+        hdr, out = _frame_recv_np(self.sock)
+        if hdr is None:
+            raise ConnectionError(
+                f"optimizer worker {self.host}:{self.port} closed")
+        if "error" in hdr:
+            raise ConnectionError(
+                f"optimizer worker {self.host}:{self.port}: "
+                f"{hdr['error']}")
+        return hdr, out
+
+    def shard(self, sid, params):
+        self._call({"op": "shard", "shard": sid}, [params])
+
+    def push(self, sid, weight, grads):
+        self._call({"op": "push", "shard": sid, "weight": weight},
+                   [grads])
+
+    def step(self, lr, wd=0.01):
+        hdr, out = self._call({"op": "step", "lr": lr, "wd": wd}, [])
+        return hdr["shards"], out
+
+    def zero_acc(self):
+        self._call({"op": "zero"}, [])
+
+    def get(self):
+        hdr, out = self._call({"op": "get"}, [])
+        return hdr["shards"], hdr["step"], out
+
+    def set(self, step, tensors):
+        self._call({"op": "set", "step": step}, tensors)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 def stage_worker_main(args):
     """One pipeline stage as a process: owns its slice of the decoder
     layers (plus the embeddings on the first stage, the final norm and
@@ -999,6 +1289,508 @@ def stage_worker_main(args):
             raise RuntimeError(f"stage {args.stage_index}: unknown op "
                                f"{op!r}")
     conn.close()
+
+
+def _go_worker_binary():
+    """Path to the built go optimizer worker, building it first if the
+    source is newer. `go run` is never used for workers: it hides the
+    real process behind a parent, so terminate() would orphan the
+    child — and the orphan keeps holding every pipe it inherited."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "crosslang", "optimizer_worker.go")
+    out = os.path.join(here, "crosslang", ".build",
+                       "optimizer_worker")
+    if not os.path.exists(out) \
+            or os.path.getmtime(out) < os.path.getmtime(src):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        subprocess.run(["go", "build", "-o", out, "."],
+                       cwd=os.path.dirname(src), check=True)
+    return out
+
+
+def shard_rank_main(args):
+    """One training rank for sharded mode: a local model replica on its
+    own device, local forward/backward, then a weighted float32
+    gradient push to the optimizer service and a parameter pull. No
+    torch.distributed, no collective, no shared backend — a cuda rank,
+    an mps rank and a cpu rank can share one job through the wire
+    alone. Push failures are reported to the launcher and retried on
+    its word (the service zeroes accumulators first, so a retried step
+    is exact)."""
+    import sys as _sys
+
+    import torch
+
+    ports = [int(x) for x in args.opt_ports.split(",")]
+    device = _check_stage_device(args.device)
+    model = build_tiny_model().to(device)
+    model.train()
+    params = list(model.parameters())
+    flat_len = sum(p.numel() for p in params)
+    n_shards = len(ports)
+    # the same even split the launcher makes (same model -> same
+    # parameter order -> same boundaries everywhere)
+    base, extra = divmod(flat_len, n_shards)
+    bounds = []
+    at = 0
+    for i in range(n_shards):
+        size = base + (1 if i < extra else 0)
+        bounds.append((at, at + size))
+        at += size
+
+    clients = [OptShardClient("127.0.0.1", pt) for pt in ports]
+    rank, batch = int(args.rank_index), int(args.batch)
+    retry_round = 0  # which launcher recovery this rank is answering
+    vocab = 512
+    seq = 64
+
+    def pull():
+        with torch.no_grad():
+            while True:
+                failed = None
+                for k, cl in enumerate(clients):
+                    try:
+                        hdr, out = cl._call({"op": "params"}, [])
+                    except (ConnectionError, BrokenPipeError,
+                            OSError) as e:
+                        failed = (k, e)
+                        break
+                    _copy_shard(k, out)
+                if failed is None:
+                    return
+                k_dead = failed[0]
+                print(f"[rank {rank}] pull-failed "
+                      f"{ports[k_dead]}", flush=True)
+                # the step is already applied and checkpointed: the
+                # launcher relaunches the worker from that checkpoint
+                # and sends another go — re-pulling is exact
+                cmd = _sys.stdin.readline().strip()
+                if cmd != "go":
+                    raise SystemExit(
+                        f"rank {rank}: launcher gave up: {cmd!r}")
+                try:
+                    clients[k_dead].close()
+                except OSError:
+                    pass
+                clients[k_dead] = OptShardClient("127.0.0.1",
+                                                 ports[k_dead])
+
+    def _copy_shard(k, out):
+        lo, hi = bounds[k]
+        seg = torch.from_numpy(out[0])
+        at = 0
+        for pm in params:
+            n = pm.numel()
+            # the param's overlap with this shard, mapped to BOTH
+            # index spaces: param offset within the param, shard
+            # offset within the shard
+            p_lo = max(0, lo - at)
+            p_hi = min(n, hi - at)
+            if p_lo < p_hi:
+                s_lo = max(0, at - lo)
+                src = seg[s_lo:s_lo + (p_hi - p_lo)]
+                pm.data.flatten()[p_lo:p_hi] = src.to(pm.device)
+            at += n
+
+    for step in range(int(args.steps)):
+        g = torch.Generator().manual_seed(1000 + rank * 1000 + step)
+        ids = torch.randint(0, vocab, (batch, seq),
+                            generator=g).to(device)
+        while True:
+            out = model(input_ids=ids, labels=ids.clone())
+            model.zero_grad(set_to_none=True)
+            out.loss.backward()
+            failed = None
+            flat = torch.cat([pm.grad.flatten().cpu()
+                              for pm in params]).numpy()
+            for k, cl in enumerate(clients):
+                lo, hi = bounds[k]
+                try:
+                    cl.push(k, float(batch),
+                            flat[lo:hi].astype("float32"))
+                except (ConnectionError, BrokenPipeError, OSError) \
+                        as e:
+                    failed = (k, e)
+                    break
+            if failed is None:
+                print(f"[rank {rank}] pushed {step}", flush=True)
+                break
+            k_dead = failed[0]
+            print(f"[rank {rank}] push-failed {ports[k_dead]} "
+                  f"r{retry_round}", flush=True)
+            cmd = _sys.stdin.readline().strip()
+            parts = cmd.split()
+            if parts[0] != "retry":
+                raise SystemExit(
+                    f"rank {rank}: launcher gave up: {cmd!r}")
+            retry_round = int(parts[1]) if len(parts) > 1 else 0
+            # the old socket died with the worker: reconnect to the
+            # relaunched one (re-pushing through the stale socket
+            # would just fail again and spin the launcher)
+            try:
+                clients[k_dead].close()
+            except OSError:
+                pass
+            clients[k_dead] = OptShardClient("127.0.0.1",
+                                             ports[k_dead])
+        while True:
+            cmd = _sys.stdin.readline().strip()
+            if cmd == "go":
+                break
+            parts = cmd.split()
+            if parts[0] != "retry":
+                raise SystemExit(
+                    f"rank {rank}: launcher gave up: {cmd!r}")
+            retry_round = int(parts[1]) if len(parts) > 1 else 0
+            # a retry can also arrive AFTER this rank's pushes landed:
+            # the step failed on the service side (a worker died
+            # mid-step). the launcher has zeroed every accumulator, so
+            # re-pushing the same gradients keeps the retried step
+            # exact — no recompute, the model has not moved
+            while True:
+                failed = None
+                for k, cl in enumerate(clients):
+                    lo, hi = bounds[k]
+                    try:
+                        cl.push(k, float(batch),
+                                flat[lo:hi].astype("float32"))
+                    except (ConnectionError, BrokenPipeError,
+                            OSError) as e:
+                        failed = (k, e)
+                        break
+                if failed is None:
+                    break
+                k_dead = failed[0]
+                print(f"[rank {rank}] push-failed {ports[k_dead]} "
+                      f"r{retry_round}", flush=True)
+                cmd = _sys.stdin.readline().strip()
+                parts = cmd.split()
+                if parts[0] != "retry":
+                    raise SystemExit(
+                        f"rank {rank}: launcher gave up: {cmd!r}")
+                retry_round = int(parts[1]) if len(parts) > 1 else 0
+                try:
+                    clients[k_dead].close()
+                except OSError:
+                    pass
+                clients[k_dead] = OptShardClient("127.0.0.1",
+                                                 ports[k_dead])
+            print(f"[rank {rank}] pushed {step}", flush=True)
+        pull()
+        print(f"[rank {rank}] loss {step} {out.loss.item():.6f}",
+              flush=True)
+    for cl in clients:
+        cl.close()
+
+
+def run_sharded(args, spec_extra: dict):
+    """The cross-vendor training mode. Rank processes (any devices the
+    spec lists) push weighted gradients to a sharded optimizer service
+    whose workers can be python/numpy or go — different languages in
+    one job, no collective anywhere. Steps are transactional like the
+    pipeline: shards are checkpointed after every completed step, a
+    dead optimizer worker is relaunched and restored, every
+    accumulator is zeroed (a retried step must not double-count pushes
+    that already landed), and the interrupted step is retried
+    identically. Returns the per-step weighted-mean losses."""
+    import queue
+    import subprocess
+    import tempfile
+    import threading
+
+    import numpy as np
+    import torch
+
+    opt_workers = spec_extra["opt_workers"]
+    ranks = spec_extra["ranks"]
+    n = len(opt_workers)
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    base_port = args.master_port
+    ports = [base_port + 1 + i for i in range(n)]
+
+    def _spawn_opt(i):
+        if opt_workers[i]["lang"] == "go":
+            return subprocess.Popen(
+                [_go_worker_binary(),
+                 "--port", str(ports[i]), "--index", str(i)])
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--opt-worker",
+             "--opt-port", str(ports[i]), "--opt-index", str(i),
+             "--opt-bind", "127.0.0.1"])
+
+    procs = [_spawn_opt(i) for i in range(n)]
+    import socket as _socket
+    for i in range(n):
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            # a dead child must fail the wait even when something else
+            # (an orphan from an earlier run) squats the port
+            if procs[i].poll() is not None:
+                raise SystemExit(
+                    f"ERROR: optimizer worker {i} died at startup "
+                    f"(exit {procs[i].returncode}; is port {ports[i]} "
+                    f"already taken?)")
+            try:
+                _socket.create_connection(("127.0.0.1", ports[i]),
+                                          timeout=1).close()
+                if procs[i].poll() is not None:
+                    raise SystemExit(
+                        f"ERROR: optimizer worker {i} died at "
+                        f"startup (exit {procs[i].returncode}; is "
+                        f"port {ports[i]} already taken?)")
+                break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise SystemExit(
+                f"ERROR: optimizer worker {i} never listened")
+    clients = [OptShardClient("127.0.0.1", pt) for pt in ports]
+    langs = [w["lang"] for w in opt_workers]
+    log(f"sharded optimizer: {n} workers ({', '.join(langs)}), "
+        f"protocol {OPT_PROTOCOL}")
+
+    # the model's flat parameter vector, sharded evenly
+    model = build_tiny_model()
+    flat = torch.cat([p.data.flatten()
+                      for p in model.parameters()]).numpy()
+    flat_len = flat.shape[0]
+    base, extra = divmod(flat_len, n)
+    bounds = []
+    at = 0
+    for i in range(n):
+        size = base + (1 if i < extra else 0)
+        bounds.append((at, at + size))
+        at += size
+    for i in range(n):
+        lo, hi = bounds[i]
+        clients[i].shard(i, flat[lo:hi].copy())
+
+    # rank processes. stderr goes to files, NOT into the stdout pipe:
+    # the launcher speaks a line protocol over stdout and library
+    # warnings must not interleave with it
+    rank_procs = []
+    rank_errs = []
+    for r, rk in enumerate(ranks):
+        ef = tempfile.NamedTemporaryFile(
+            prefix=f"shardrank{r}-", suffix=".err", delete=False)
+        rank_errs.append(ef)
+        rank_procs.append(subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--shard-rank",
+             "--rank-index", str(r),
+             "--opt-ports", ",".join(str(p) for p in ports),
+             "--device", rk["device"], "--batch", str(rk["batch"]),
+             "--steps", str(args.steps)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=ef, text=True))
+
+    lines = queue.Queue()
+
+    def reader(r):
+        for line in rank_procs[r].stdout:
+            lines.put((r, line.strip()))
+    for r in range(len(ranks)):
+        threading.Thread(target=reader, args=(r,),
+                         daemon=True).start()
+
+    weights = [rk["batch"] for rk in ranks]
+    wsum = float(sum(weights))
+    ckpts = [None] * n
+    step_losses = []
+
+    def _relaunch_opt(i):
+        if procs[i].poll() is None:
+            procs[i].kill()
+            procs[i].wait()
+        try:
+            clients[i].close()
+        except OSError:
+            pass
+        procs[i] = _spawn_opt(i)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if procs[i].poll() is not None:
+                raise SystemExit(
+                    f"ERROR: optimizer worker {i} died at relaunch "
+                    f"(exit {procs[i].returncode}; is port "
+                    f"{ports[i]} already taken?)")
+            try:
+                import socket as _socket
+                _socket.create_connection(("127.0.0.1", ports[i]),
+                                          timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.2)
+        clients[i] = OptShardClient("127.0.0.1", ports[i])
+        # the fresh worker has no shards: create the shard first, then
+        # restore moments on top (set alone is a no-op on an empty
+        # worker, which would silently drop the recovery)
+        lo, hi = bounds[i]
+        clients[i].shard(i, flat[lo:hi].copy())
+        if ckpts[i] is not None:
+            clients[i].set(ckpts[i][1], ckpts[i][2])
+        # every accumulator is zeroed: pushes that already landed on
+        # survivors must not double-count in the retried step
+        for cl in clients:
+            try:
+                cl.zero_acc()
+            except (ConnectionError, BrokenPipeError, OSError):
+                pass
+        log(f"optimizer worker {i} relaunched and restored; "
+            f"accumulators zeroed for the exact retry")
+
+    import socket as _socket
+
+    def _step_all():
+        for i, cl in enumerate(clients):
+            try:
+                cl.step(1e-4)
+            except (ConnectionError, BrokenPipeError, OSError):
+                failures.put(i)
+                raise
+
+    def _ckpt_all():
+        out = []
+        for i, cl in enumerate(clients):
+            try:
+                out.append(cl.get())
+            except (ConnectionError, BrokenPipeError, OSError):
+                failures.put(i)
+                raise
+        return out
+
+    failures = queue.Queue()
+    retry_round = [0]  # retries are round-tagged: a push-failed line
+    # from an earlier round is stale (its worker was relaunched and
+    # every rank was told to re-push) — acting on it would kill the
+    # healthy replacement and spin forever
+    # test hook: TC_KILL_OPT_AT="step:worker" kills that optimizer
+    # worker from inside the loop at that step — the only way to hit
+    # the mid-flight window deterministically (steps take ~80ms after
+    # startup, an external pkill cannot land inside one)
+    kill_at = os.environ.get("TC_KILL_OPT_AT")
+    kill_done = [False]
+    early = {}  # rank -> its next step's "pushed" line, arrived while
+    # the launcher was still collecting the previous step's losses
+    # (ranks print loss k and push k+1 back to back)
+    for step in range(args.steps):
+        if kill_at and not kill_done[0]:
+            ks, ki = kill_at.split(":")
+            if step == int(ks):
+                kill_done[0] = True
+                procs[int(ki)].kill()
+                procs[int(ki)].wait()
+                log(f"optimizer worker {ki} killed by test hook "
+                    f"(step {step})")
+        while True:
+            dead = None
+            try:
+                # every rank pushes; a push failure names the dead
+                # worker's port (other lines — warnings — are ignored)
+                pushed = set()
+                while len(pushed) < len(ranks):
+                    if any(k[0] == step for k in early):
+                        k = next(k for k in early if k[0] == step)
+                        r, line = early.pop(k)
+                    else:
+                        r, line = lines.get(timeout=300)
+                    if f"pushed {step}" in line:
+                        pushed.add(r)
+                    elif "push-failed" in line:
+                        # every rank is now stalled waiting on stdin:
+                        # stop collecting and recover immediately —
+                        # unless this report is from an earlier retry
+                        # round (stale: its worker is already back)
+                        parts = line.split()
+                        try:
+                            rround = int(parts[-1][1:])
+                        except (ValueError, IndexError):
+                            rround = 0
+                        if rround == retry_round[0]:
+                            try:
+                                dead = ports.index(int(parts[-2]))
+                            except ValueError:
+                                pass
+                            break
+                    else:
+                        log(f"[rank {r}] {line}")
+                if dead is not None:
+                    failures.put(dead)
+                    raise ConnectionError(
+                        f"optimizer worker {dead} died mid-push")
+                _step_all()
+                ckpts = _ckpt_all()
+                for r in range(len(ranks)):
+                    rank_procs[r].stdin.write("go\n")
+                    rank_procs[r].stdin.flush()
+                losses = {}
+                while len(losses) < len(ranks):
+                    r, line = lines.get(timeout=300)
+                    if f"loss {step} " in line:
+                        losses[r] = float(line.split()[-1])
+                    elif "pull-failed" in line:
+                        # the step is already applied and checkpointed:
+                        # relaunch the worker, restore, send this rank
+                        # another go — do NOT restart the step (the
+                        # other ranks already pulled their weights)
+                        try:
+                            pi = ports.index(int(line.split()[-1]))
+                        except ValueError:
+                            pi = None
+                        if pi is not None:
+                            log(f"optimizer worker {pi} died "
+                                f"mid-pull; recovering")
+                            _relaunch_opt(pi)
+                            rank_procs[r].stdin.write("go\n")
+                            rank_procs[r].stdin.flush()
+                    elif f"pushed {step + 1}" in line:
+                        # the rank already pushed the next step while
+                        # we were collecting losses — stash, do not eat
+                        early[(step + 1, r)] = (r, line)
+                    else:
+                        log(f"[rank {r}] {line}")
+                mean = sum(weights[r] * l for r, l in
+                           losses.items()) / wsum
+                step_losses.append(mean)
+                log(f"step {step + 1}/{args.steps}: weighted loss "
+                    f"{mean:.4f}")
+                break
+            except (ConnectionError, BrokenPipeError,
+                    OSError) as e:
+                if dead is None:
+                    try:
+                        dead = failures.get(timeout=5)
+                    except queue.Empty:
+                        raise
+                log(f"optimizer worker {dead} died mid-step ({e}); "
+                    f"recovering")
+                _relaunch_opt(dead)
+                retry_round[0] += 1
+                for r in range(len(ranks)):
+                    rank_procs[r].stdin.write(
+                        f"retry {retry_round[0]}\n")
+                    rank_procs[r].stdin.flush()
+    for r in range(len(ranks)):
+        try:
+            rank_procs[r].stdin.close()
+            rank_procs[r].wait(timeout=60)
+        except Exception:
+            rank_procs[r].kill()
+        try:
+            os.unlink(rank_errs[r].name)
+        except OSError:
+            pass
+        rank_errs[r].close()
+    final_flat = None
+    if ckpts and ckpts[0] is not None:
+        # each worker owns exactly one shard in this mode: its params
+        # are the first of the three tensors it reported
+        final_flat = np.concatenate([c[2][0] for c in ckpts])
+    for i in range(n):
+        procs[i].terminate()
+        procs[i].wait()
+        clients[i].close()
+    return step_losses, final_flat
 
 
 def run_pipeline(args, spec_extra: dict):
@@ -1661,6 +2453,199 @@ def self_test():
               "both relaunched from checkpoint, final losses == the "
               "no-death run step for step)")
 
+    # sharded optimizer service: heterogeneous workers, heterogeneous
+    # languages, one optimizer — no collective anywhere
+    print("[selftest] sharded optimizer (cross-language shards)")
+    import numpy as np
+    import shutil
+    import subprocess as _sp
+
+    go_path = shutil.which("go")
+    have_go = go_path is not None
+    if not have_go:
+        print("  SKIP go optimizer worker: no go toolchain")
+
+    def _spawn_opt_worker(port, lang):
+        if lang == "go":
+            return _sp.Popen(
+                [_go_worker_binary(), "--port", str(port),
+                 "--index", "0"],
+                stdout=_sp.DEVNULL, stderr=_sp.STDOUT)
+        return _sp.Popen(
+            [sys.executable, os.path.abspath(__file__), "--opt-worker",
+             "--opt-port", str(port), "--opt-index", "0",
+             "--opt-bind", "127.0.0.1"],
+            stdout=_sp.DEVNULL, stderr=_sp.STDOUT)
+
+    def _wait_opt(port, proc):
+        import socket as _sk
+        t0 = time.time()
+        while time.time() - t0 < 90:
+            try:
+                _sk.create_connection(("127.0.0.1", port),
+                                      timeout=1).close()
+                return
+            except OSError:
+                if proc.poll() is not None:
+                    raise SystemExit("opt worker died at startup")
+                time.sleep(0.2)
+        raise SystemExit("opt worker never listened")
+
+    # 1. the math: one shard step on each language == torch AdamW
+    torch.manual_seed(5)
+    p0 = torch.randn(64)
+    g0 = torch.randn(64)
+    ref_p = p0.clone().requires_grad_(True)
+    ref_p.grad = g0.clone()
+    ref_opt = torch.optim.AdamW([ref_p], lr=1e-3, weight_decay=0.01)
+    ref_opt.step()
+    ref_final = ref_p.detach().numpy()
+
+    lang_diffs = {}
+    for lang in (["python"] + (["go"] if have_go else [])):
+        import socket as _sk2
+        sk = _sk2.socket()
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+        sk.close()
+        proc = _spawn_opt_worker(port, lang)
+        try:
+            _wait_opt(port, proc)
+            cl = OptShardClient("127.0.0.1", port)
+            cl.shard(0, p0.numpy().copy())
+            cl.push(0, 1.0, g0.numpy().copy())
+            shards, out = cl.step(1e-3, 0.01)
+            d = float(np.abs(out[0] - ref_final).max())
+            assert d < 1e-6, (lang, d)
+            lang_diffs[lang] = d
+            # handshake: a wrong protocol version is refused with the
+            # reason, not guessed at
+            try:
+                OptShardClient("127.0.0.1", port, protocol=99)
+                raise AssertionError("version mismatch accepted")
+            except ConnectionError as e:
+                assert "protocol mismatch" in str(e), e
+            cl.close()
+        finally:
+            proc.terminate()
+            proc.wait()
+    print(f"  OK (shard step == torch AdamW: "
+          f"{', '.join(f'{k} {v:.2e}' for k, v in
+                       lang_diffs.items())}; wrong protocol "
+          f"versions refused with the reason)")
+
+    # 2. the mode end to end: python + go workers serving one
+    # optimizer, cpu + mps ranks with unequal batches — no collective
+    if have_go:
+        stage2 = "mps" if torch.backends.mps.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as td5:
+            spec5 = os.path.join(td5, "sharded.toml")
+            with open(spec5, "w") as f:
+                f.write('mode = "sharded"\n\n'
+                        '[[opt_worker]]\nlang = "python"\n\n'
+                        '[[opt_worker]]\nlang = "go"\n\n'
+                        '[[rank]]\ndevice = "cpu"\nbatch = 8\n\n'
+                        f'[[rank]]\ndevice = "{stage2}"\nbatch = 4\n')
+            a5 = A()
+            a5.spec = spec5
+            a5.steps = 3
+            # genuinely free ports: an orphaned worker from a timed-out
+            # earlier selftest run must not squat them (a pid-derived
+            # base still collides when pids share a residue)
+            import socket as _sk3
+            _keep = []
+            for _ in range(3):
+                _s = _sk3.socket()
+                _s.bind(("127.0.0.1", 0))
+                _keep.append(_s)
+            base5 = min(_s.getsockname()[1] for _s in _keep) - 1
+            for _s in _keep:
+                _s.close()
+            a5.master_port = base5
+            _, extra5 = parse_spec(spec5)
+            sh_losses, sh_flat = run_sharded(a5, extra5)
+
+            # the monolithic reference: same seeds, weighted mean
+            ref5 = build_tiny_model()
+            ref5.train()
+            opt5 = torch.optim.AdamW(ref5.parameters(), lr=1e-4)
+            ref_losses = []
+            for step in range(3):
+                ls = []
+                for r, b in ((0, 8), (1, 4)):
+                    g = torch.Generator().manual_seed(
+                        1000 + r * 1000 + step)
+                    ids = torch.randint(0, 512, (b, 64), generator=g)
+                    loss_r = ref5(input_ids=ids,
+                                  labels=ids.clone()).loss
+                    ls.append(loss_r)
+                    (loss_r * (b / 12)).backward()
+                opt5.step()
+                opt5.zero_grad()
+                ref_losses.append((8 * ls[0].item()
+                                   + 4 * ls[1].item()) / 12)
+            tol = 1e-4 if stage2 == "cpu" else 1e-3
+            for k, (a_, b_) in enumerate(zip(sh_losses, ref_losses)):
+                assert abs(a_ - b_) < tol, (k, a_, b_)
+            ref_flat = torch.cat([p.data.flatten() for p in
+                                  ref5.parameters()]).numpy()
+            dw = float(np.abs(sh_flat - ref_flat).max())
+            assert dw < tol, dw
+            print(f"  OK (mode end to end: python+go shards, "
+                  f"cpu+{stage2} ranks, unequal batches — losses and "
+                  f"final weights == monolithic to {dw:.2e})")
+
+            # 3. elastic: kill the go optimizer worker mid-run. steps
+            # take ~80ms after startup, so an external pkill cannot
+            # reliably land inside one — the in-process hook kills the
+            # go worker at a named step, deterministically. cpu ranks:
+            # the elastic behavior under test is worker-level, and a
+            # wedged mps device (heavy prior mps use) can stall a fresh
+            # mps process indefinitely — the mode proof above already
+            # covers cpu+mps
+            spec6 = os.path.join(td5, "sharded_cpu.toml")
+            with open(spec6, "w") as f:
+                f.write('mode = "sharded"\n\n'
+                        '[[opt_worker]]\nlang = "python"\n\n'
+                        '[[opt_worker]]\nlang = "go"\n\n'
+                        '[[rank]]\ndevice = "cpu"\nbatch = 8\n\n'
+                        '[[rank]]\ndevice = "cpu"\nbatch = 4\n')
+            clean = _sp.run(
+                [sys.executable, os.path.abspath(__file__), "--spec",
+                 spec6, "--steps", "12", "--master-port",
+                 str(base5 + 10), "--launch"],
+                capture_output=True, text=True, timeout=600)
+            ref6 = [float(x) for x in re.findall(
+                r"weighted loss ([0-9.]+)", clean.stdout)]
+            assert len(ref6) == 12, clean.stdout[-500:]
+
+            env6 = dict(os.environ)
+            env6["TC_KILL_OPT_AT"] = "4:1"
+            p6 = _sp.Popen(
+                [sys.executable, os.path.abspath(__file__), "--spec",
+                 spec6, "--steps", "12", "--master-port",
+                 str(base5 + 20), "--launch"],
+                stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True,
+                env=env6)
+            got6 = []
+            lines6 = []
+            for line in p6.stdout:
+                lines6.append(line)
+                m = re.search(r"weighted loss ([0-9.]+)", line)
+                if m:
+                    got6.append(float(m.group(1)))
+            rc6 = p6.wait(timeout=600)
+            out6 = "".join(lines6)
+            assert rc6 == 0, (rc6, out6[-500:])
+            assert "killed by test hook" in out6, out6[-500:]
+            assert "relaunched" in out6, out6[-500:]
+            assert got6 == ref6, (got6, ref6)
+            print("  OK (elastic: go optimizer worker SIGKILLed "
+                  "mid-run, relaunched from checkpoint, losses == the "
+                  "no-death run step for step)")
+    else:
+        print("  SKIP mode end to end: needs the go toolchain")
+
     print("[selftest] all pass")
 
 
@@ -1692,6 +2677,17 @@ def main():
                     help=argparse.SUPPRESS)
     ap.add_argument("--stage", action="store_true",
                     help=argparse.SUPPRESS)
+    ap.add_argument("--opt-worker", action="store_true",
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--opt-port", type=int, default=0)
+    ap.add_argument("--opt-index", type=int, default=0)
+    ap.add_argument("--opt-bind", default="127.0.0.1")
+    ap.add_argument("--shard-rank", action="store_true",
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--opt-ports", default="")
+    ap.add_argument("--rank-index", type=int, default=0)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--stage-index", type=int, default=0)
     ap.add_argument("--stage-count", type=int, default=1)
     ap.add_argument("--stage-layers", default="0:1")
@@ -1719,11 +2715,27 @@ def main():
     if args.stage:
         stage_worker_main(args)
         return
+    if args.opt_worker:
+        optimizer_worker_main(args)
+        return
+    if args.shard_rank:
+        shard_rank_main(args)
+        return
 
     if not args.spec:
         ap.error("--spec is required (unless --selftest or --worker)")
     nodes, extra = parse_spec(args.spec)
     mode = args.mode or extra["mode"]
+    if mode == "sharded":
+        if args.validate:
+            for i, w in enumerate(extra["opt_workers"]):
+                log(f"opt_worker {i}: {w['lang']}")
+            for i, r in enumerate(extra["ranks"]):
+                _check_stage_device(r["device"])
+                log(f"rank {i}: batch {r['batch']} on {r['device']}")
+            return
+        run_sharded(args, extra)
+        return
     if mode in ("pipeline", "pipeline-cluster"):
         if args.validate:
             for st in extra["stages"]:

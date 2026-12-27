@@ -37,6 +37,43 @@ silently). the selftest kills one stage mid-run, and kills two stages
 of a three-stage pipeline in the same step, and asserts the recovered
 losses equal the no-death run step for step.
 
+sharded mode: the optimizer becomes a service that heterogeneous
+hardware and languages serve together. rank processes (any devices,
+unequal batches) push weighted float32 gradients to shard workers over
+a versioned wire protocol — no torch.distributed, no collective, no
+shared backend, which is what makes a cuda rank, an mps rank and a cpu
+rank share one job. the shard workers can be python (numpy only, no
+torch) or go (crosslang/optimizer_worker.go, standard library only) —
+different languages serving shards of the SAME optimizer in one job.
+the workers own the parameter shards and the adamw moments, apply the
+weighted mean of pushed gradients (weight = batch size, exactly the
+global-batch mean), and every connection opens with a protocol
+version handshake — mismatched versions are refused with the reason,
+not guessed at. worker death is transactional: shards are checkpointed
+after every completed step, a dead worker is relaunched and restored,
+all accumulators are zeroed so a retried step is exact. the selftest
+proves the shard math equals torch adamw in both languages, the whole
+mode equals monolithic training (losses and final weights), the
+version refusal, and recovery from a SIGKILLed go worker mid-run.
+
+sharded spec:
+
+    mode = "sharded"
+
+    [[opt_worker]]
+    lang = "python"
+
+    [[opt_worker]]
+    lang = "go"
+
+    [[rank]]
+    device = "cpu"
+    batch = 8
+
+    [[rank]]
+    device = "mps"
+    batch = 4
+
 dp spec:
 
     [[node]]
