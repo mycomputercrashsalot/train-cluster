@@ -668,6 +668,11 @@ class Pipeline:
         else:
             out = h
         self.fwd_cache[(i, mb)] = (x_in, out)
+        # 1F1B bookkeeping: in-flight activations per stage (fwd adds,
+        # bwd pops) — the peak proves the schedule bounds memory by the
+        # pipeline depth instead of the micro-batch count
+        self._outstanding[i] += 1
+        self.peaks[i] = max(self.peaks[i], self._outstanding[i])
         return out, pos
 
     def _stage_bwd(self, i, mb, dx_in, scale: float):
@@ -677,6 +682,7 @@ class Pipeline:
 
         if dx_in is not None:
             dx_in = dx_in.to(self.stages[i]["device"])
+        self._outstanding[i] -= 1
         x_in, out = self.fwd_cache[(i, mb)]
         params = self._stage_params(i)
         target = out * scale if self.stages[i]["last"] else out
@@ -702,6 +708,8 @@ class Pipeline:
         math serially — the timing proof compares the two."""
         f = len(micro_batches)
         self.fwd_cache = {}
+        self._outstanding = [0] * len(self.stages)
+        self.peaks = [0] * len(self.stages)
         if not threaded:
             losses = []
             for mb, (ids, labels) in enumerate(micro_batches):
@@ -723,14 +731,33 @@ class Pipeline:
         loss_q = queue.Queue()
 
         def stage_thread(i):
-            for _ in range(f):
+            # 1F1B: after min(n-1-i, f) warmup forwards each stage
+            # alternates one forward with one backward, so in-flight
+            # activations per stage stay bounded by the pipeline depth
+            # instead of growing with the micro-batch count (the flush
+            # schedule ran every forward before any backward)
+            warm = min(n - 1 - i, f)
+            for _ in range(warm):
                 mb, incoming, pos, labels = fwd_q[i].get()
                 out, pos = self._stage_fwd(i, incoming, pos, labels, mb)
-                if self.stages[i]["last"]:
+                fwd_q[i + 1].put((mb, out, pos, labels))
+            for _ in range(f - warm):
+                mb, incoming, pos, labels = fwd_q[i].get()
+                out, pos = self._stage_fwd(i, incoming, pos, labels, mb)
+                if i == n - 1:
                     loss_q.put((mb, out))
+                    # the last stage backward follows its own forward
+                    # immediately — no external seeding, no flush
+                    dx_out = self._stage_bwd(i, mb, None, 1.0 / f)
+                    if i > 0:
+                        bwd_q[i - 1].put((mb, dx_out))
                 else:
                     fwd_q[i + 1].put((mb, out, pos, labels))
-            for _ in range(f):
+                    mb2, dx = bwd_q[i].get()
+                    dx_out = self._stage_bwd(i, mb2, dx, 1.0 / f)
+                    if i > 0:
+                        bwd_q[i - 1].put((mb2, dx_out))
+            for _ in range(warm):
                 mb, dx = bwd_q[i].get()
                 dx_out = self._stage_bwd(i, mb, dx, 1.0 / f)
                 if i > 0:
@@ -746,10 +773,8 @@ class Pipeline:
         for _ in range(f):
             mb, loss = loss_q.get()
             losses[mb] = loss.item()
-        # all forwards done (flush pipeline); seed the backward chain at
-        # the last stage — it flows upstream through the bwd queues
-        for mb in range(f):
-            bwd_q[n - 1].put((mb, None))
+        # the backward chain is self-starting: the last stage runs each
+        # micro-batch's backward right after its forward (1F1B)
         for t in threads:
             t.join()
         return losses
@@ -862,6 +887,7 @@ def stage_worker_main(args):
         params += list(model.lm_head.parameters())
     opt = torch.optim.AdamW(params, lr=1e-4)
     cache = {}
+    peak = [0]  # max micro-batches cached at once (the 1F1B bound)
 
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
@@ -902,10 +928,12 @@ def stage_worker_main(args):
                     logits[:, :-1].reshape(-1, logits.shape[-1]),
                     labels_d[:, 1:].reshape(-1))
                 cache[mb] = (x_in, out)
+                peak[0] = max(peak[0], len(cache))
                 _frame_send(conn, {"op": "fwd_res", "mb": mb},
                             [out.detach().cpu()])
             else:
                 cache[mb] = (x_in, h)
+                peak[0] = max(peak[0], len(cache))
                 cos, sin = pos
                 _frame_send(conn, {"op": "fwd_res", "mb": mb},
                             [h.detach().cpu(), cos.detach().cpu(),
@@ -935,7 +963,9 @@ def stage_worker_main(args):
             opt.step()
             opt.zero_grad(set_to_none=True)
             cache.clear()
-            _frame_send(conn, {"op": "ack"}, [])
+            _frame_send(conn, {"op": "ack",
+                               "peak": peak[0]}, [])
+            peak[0] = 0
         elif op == "zero":
             opt.zero_grad(set_to_none=True)
             cache.clear()
@@ -1118,11 +1148,12 @@ def run_pipeline_cluster(args, spec_extra: dict):
                         if i == n - 1:
                             state["losses"][hdr["mb"]] = \
                                 tensors[0].item()
-                            if len(state["losses"]) == f:
-                                for m in range(f):
-                                    _frame_send(socks[n - 1],
-                                                {"op": "bwd", "mb": m,
-                                                 "scale": 1.0 / f}, [])
+                            # 1F1B: the last stage's backward for a
+                            # micro-batch follows its forward
+                            # immediately — no flush, no seeding loop
+                            _frame_send(socks[n - 1],
+                                        {"op": "bwd", "mb": hdr["mb"],
+                                         "scale": 1.0 / f}, [])
                         else:
                             target = i + 1
                             _frame_send(socks[target],
@@ -1139,7 +1170,7 @@ def run_pipeline_cluster(args, spec_extra: dict):
                                         {"op": "bwd", "mb": hdr["mb"]},
                                         tensors)
                     elif op in ("params", "ack"):
-                        ctrl.put((i, tensors))
+                        ctrl.put((i, hdr, tensors))
                 except (ConnectionError, BrokenPipeError, OSError):
                     # the neighbor is dead; report it and keep reading
                     # our own socket (the frame is dropped — the step is
@@ -1159,11 +1190,12 @@ def run_pipeline_cluster(args, spec_extra: dict):
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                j, got = ctrl.get(timeout=max(0.1, deadline - time.time()))
+                j, hdr, got = ctrl.get(
+                    timeout=max(0.1, deadline - time.time()))
             except queue.Empty:
                 break
             if j == i:
-                return got
+                return got, hdr
             # a straggler from an aborted transaction; drop it
         raise ConnectionError(f"stage {i} did not answer {op}")
 
@@ -1185,10 +1217,22 @@ def run_pipeline_cluster(args, spec_extra: dict):
         pumps[i] = threading.Thread(target=pump, args=(i,), daemon=True)
         pumps[i].start()
         for j in range(n):
-            _frame_send(socks[j], {"op": "set", "steps": steps_done},
-                        ckpts[j] if ckpts else [])
-            _stage_op(j, "zero")
-        log(f"stage {i} relaunched; all stages restored to the last "
+            try:
+                if procs[j].poll() is not None:
+                    log(f"stage {j} is also dead; it gets its own "
+                        f"recovery pass")
+                    continue
+                _frame_send(socks[j], {"op": "set", "steps": steps_done},
+                            ckpts[j] if ckpts else [])
+                _stage_op(j, "zero")
+            except (ConnectionError, BrokenPipeError, OSError):
+                # j died in the same step (multi-death): restoring it
+                # is impossible until IT is relaunched — leave it for
+                # the next recovery pass, which the retry loop always
+                # reaches because sending to a dead stage fails again
+                log(f"stage {j} is also dead; it gets its own recovery "
+                    f"pass")
+        log(f"stage {i} relaunched; live stages restored to the last "
             f"checkpoint")
 
     ckpts = None
@@ -1204,17 +1248,56 @@ def run_pipeline_cluster(args, spec_extra: dict):
                 state["losses"] = {}
                 state["bwd_done"] = 0
                 done_evt.clear()
+                # stale death reports from an aborted attempt must not
+                # kill the retry: a pump can queue one report per
+                # failed relay and the liveness poll one per pass, so
+                # the queue can hold many entries for one death. drain
+                # them — a real death re-reports within one liveness
+                # poll (2ms) or one socket error
+                while not failures.empty():
+                    failures.get_nowait()
+                reported = set()
                 for m, (ids, labels) in enumerate(micro):
+                    # 1F1B pacing: stage 0 keeps at most n
+                    # micro-batches in flight (warmup depth), so its
+                    # activation memory is bounded by the pipeline
+                    # depth, not the micro-batch count
+                    while n > 1 and \
+                            m - state["bwd_done"] >= n - 1:
+                        time.sleep(0.002)
+                        if not failures.empty():
+                            break
+                        # a killed stage's socket can still accept
+                        # sends silently, so death detection cannot
+                        # rely on socket errors alone — poll the
+                        # processes
+                        for pi in range(n):
+                            if procs[pi].poll() is not None \
+                                    and pi not in reported:
+                                reported.add(pi)
+                                failures.put(pi)
+                                break
                     _frame_send(socks[0], {"op": "fwd", "mb": m},
                                 [ids, labels])
                 while not done_evt.wait(0.05):
                     if not failures.empty():
                         raise ConnectionError("stage died mid-step")
+                    for pi in range(n):
+                        if procs[pi].poll() is not None \
+                                and pi not in reported:
+                            reported.add(pi)
+                            failures.put(pi)
+                            raise ConnectionError(
+                                "stage died mid-step")
                 if not failures.empty():
                     raise ConnectionError("stage died mid-step")
+                peaks = []
                 for i in range(n):
-                    _stage_op(i, "step")
-                ckpts = [_stage_op(i, "get") for i in range(n)]
+                    _, hdr = _stage_op(i, "step")
+                    peaks.append(hdr.get("peak", 0))
+                ckpts = [_stage_op(i, "get")[0] for i in range(n)]
+                state["peaks"] = peaks
+                args._peaks = peaks
                 step_losses.append(sum(state["losses"].values()) / f)
                 mean_loss = step_losses[-1]
                 log(f"step {step + 1}/{args.steps}: loss "
@@ -1385,6 +1468,18 @@ def self_test():
     assert all(abs(a - b) < 1e-6 for a, b in zip(losses, thr)), (losses, thr)
     print("  OK (threaded pipeline == serial pipeline, per micro-batch)")
 
+    # 1F1B: in-flight activations per stage are bounded by the pipeline
+    # depth, not the micro-batch count (a flush schedule would hold all
+    # F). two stages: stage 0 peaks at 2, the last at 1
+    n_st = len(pipe.stages)
+    assert pipe.peaks[0] <= n_st, pipe.peaks
+    assert pipe.peaks[-1] == 1, pipe.peaks
+    assert len(micro) > n_st, "the proof needs F > depth"
+    assert all(pk < len(micro) for pk in pipe.peaks), pipe.peaks
+    print(f"  OK (1F1B: peak in-flight activations {pipe.peaks} with "
+          f"{len(micro)} micro-batches — bounded by depth "
+          f"{n_st}, not F)")
+
     # overlap proof: on heterogeneous stages the threaded step must not
     # be slower than the serial one (same-device cpu stages are
     # GIL-bound and demonstrate nothing, so they are skipped honestly)
@@ -1467,6 +1562,16 @@ def self_test():
         print(f"  OK (cpu+{stage2} stage processes: losses "
               f"{[round(x, 4) for x in cluster_losses]} == monolithic)")
 
+        # 1F1B across processes: the coordinator paces stage 0 to the
+        # pipeline depth and the last stage alternates forward/backward
+        peaks4 = a4._peaks
+        assert peaks4[-1] == 1, peaks4
+        assert peaks4[0] <= len(extra4["stages"]), peaks4
+        print(f"  OK (1F1B across processes: peak cached micro-batches "
+              f"per stage {peaks4} with "
+              f"{extra4['micro_batches']} per step — bounded by "
+              f"depth, not F)")
+
         # elastic: kill a stage mid-run; the recovered run must equal
         # the no-death run step for step
         clean = subprocess.run(
@@ -1506,6 +1611,55 @@ def self_test():
         print("  OK (elastic: stage SIGKILLed mid-run, relaunched from "
               "checkpoint, final losses == the no-death run step for "
               "step)")
+
+        # two stages die in the SAME step: a 3-stage pipeline, stages
+        # 0 and 2 SIGKILLed together mid-run; the survivor (stage 1)
+        # must also rewind to the checkpoint for the retry to match
+        m3 = build_tiny_model(layers=3)
+        m3_dir = os.path.join(td4, "m3")
+        m3.save_pretrained(m3_dir)
+        spec5 = os.path.join(td4, "pc3.toml")
+        with open(spec5, "w") as f:
+            f.write('mode = "pipeline-cluster"\nmicro_batches = 4\n\n'
+                    '[[stage]]\ndevice = "cpu"\nlayers = 1\n\n'
+                    '[[stage]]\ndevice = "cpu"\nlayers = 1\n\n'
+                    '[[stage]]\ndevice = "cpu"\nlayers = 1\n')
+        clean3 = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--spec", spec5,
+             "--steps", "6", "--master-port", "29801", "--model", m3_dir],
+            capture_output=True, text=True, timeout=300)
+        ref3 = [float(x) for x in re.findall(
+            r"step \d+/\d+: loss ([0-9.]+)", clean3.stdout)]
+        assert len(ref3) == 6, clean3.stdout[-500:]
+
+        p3 = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--spec", spec5,
+             "--steps", "6", "--master-port", "29811", "--model", m3_dir],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        seen3 = 0
+        killed3 = False
+        got3 = []
+        lines3 = []
+        for line in p3.stdout:
+            lines3.append(line)
+            m = re.search(r"step \d+/\d+: loss ([0-9.]+)", line)
+            if m:
+                got3.append(float(m.group(1)))
+                seen3 += 1
+                if seen3 == 2 and not killed3:
+                    subprocess.run(["pkill", "-9", "-f",
+                                    f"stage-port {29811 + 1}"])
+                    subprocess.run(["pkill", "-9", "-f",
+                                    f"stage-port {29811 + 3}"])
+                    killed3 = True
+        rc3 = p3.wait(timeout=300)
+        out3 = "".join(lines3)
+        assert rc3 == 0 and killed3, (rc3, killed3, out3[-500:])
+        assert out3.count("relaunched") >= 2, out3[-500:]
+        assert got3 == ref3, (got3, ref3)
+        print("  OK (elastic: TWO stages SIGKILLed in the same step, "
+              "both relaunched from checkpoint, final losses == the "
+              "no-death run step for step)")
 
     print("[selftest] all pass")
 

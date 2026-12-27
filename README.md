@@ -17,8 +17,11 @@ pipeline mode: stages, no collectives. the model's decoder layers split
 into consecutive stages on different devices, micro-batches flow
 through stage threads (stage s+1 computes micro-batch i while stage s
 computes i+1), backward runs stage-by-stage in reverse with per-stage
-autograd. only activation tensors cross the boundaries. flush-style
-schedule, not 1f1b, the bubble shrinks as the micro-batch count grows.
+autograd. only activation tensors cross the boundaries. 1f1b
+schedule: after a warmup of one forward per upstream stage, each stage
+alternates one forward with one backward, so the activations held per
+stage are bounded by the pipeline depth instead of the micro-batch
+count (the selftest measures the peak: depth-bounded, not F-bounded).
 
 pipeline-cluster mode: the same pipeline with each stage as its own
 worker process, local or over ssh (add host/transport/dir to a
@@ -28,8 +31,11 @@ transactional: parameters and optimizer moments are checkpointed from
 every stage after each completed step, a dead stage (even SIGKILL
 mid-step) is relaunched with the same assignment, all stages restore
 from the last checkpoint, and the interrupted step is retried
-identically. the selftest kills a stage mid-run and asserts the
-recovered losses equal the no-death run step for step.
+identically. deaths are found both by socket errors and by polling the
+stage processes (a killed stage's socket can still accept sends
+silently). the selftest kills one stage mid-run, and kills two stages
+of a three-stage pipeline in the same step, and asserts the recovered
+losses equal the no-death run step for step.
 
 dp spec:
 
