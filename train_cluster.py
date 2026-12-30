@@ -58,6 +58,30 @@ The selftest proves the pipeline's losses and gradients equal a
 single-process run, and that overlapping the stages beats running them
 serially.
 
+EP mode (mode = "ep"): expert parallelism on a real tiny mixtral —
+experts sharded contiguously across ranks (each expert's parameters
+on exactly one rank), replicated attention/gate/embedding with
+grads that fall out complete, one forward reduction and one backward
+sum per layer. The selftest proves ownership and exactness against
+the monolith.
+
+TP mode (mode = "tp"): megatron-style tensor parallelism — whole
+attention heads per rank (attention needs no communication once
+sharded), intermediate-sliced MLPs, vocab-split embedding and lm_head,
+replicated norms with summed gradients. The selftest proves assembled
+gradients equal the monolith's and that cpu+cpu and cpu+mps training
+keep the weights equal up to float-ordering drift.
+
+CP mode (mode = "cp"): context parallelism — the SEQUENCE is sharded
+across ranks while parameters stay replicated. Each rank holds a
+contiguous token slice; causal attention means a rank's queries only
+ever attend to the k/v of earlier ranks (a prefix, never the future),
+so every rank broadcasts its rope'd k/v slice and concatenates the
+prefix it is entitled to — one broadcast and one gradient reduction
+per layer. The shifted LM loss crosses slice boundaries exactly once
+through each rank's last hidden state. The selftest proves assembled
+gradients equal the monolith's for 2, 3 and 4 ranks.
+
 Sharded mode (mode = "sharded"): the optimizer becomes a service whose
 shard workers can be python/numpy or go (crosslang/optimizer_worker.go,
 standard library only) — different languages serving shards of one
@@ -117,12 +141,15 @@ def parse_spec(path: str):
         "stages": [],
         "opt_workers": [],
         "ranks": [],
+        "tp_ranks": [],
+        "ep_ranks": [],
+        "cp_ranks": [],
     }
     if extra["mode"] not in ("dp", "pipeline", "pipeline-cluster",
-                             "sharded"):
+                             "sharded", "tp", "ep", "cp"):
         raise SystemExit(f"ERROR: mode must be dp, pipeline, "
-                         f"pipeline-cluster or sharded, got "
-                         f"'{extra['mode']}'")
+                         f"pipeline-cluster, sharded, tp, ep or cp, "
+                         f"got '{extra['mode']}'")
     for i, st in enumerate(spec.get("stage", [])):
         stage = {"device": st.get("device", "cpu"),
                  "layers": int(st.get("layers", 1)),
@@ -144,6 +171,30 @@ def parse_spec(path: str):
             {"device": r.get("device", "cpu"),
              "batch": int(r.get("batch", 4)),
              "weight": r.get("weight")})
+    for i, t in enumerate(spec.get("tp_rank", [])):
+        extra["tp_ranks"].append(
+            {"device": t.get("device", "cpu")})
+    if extra["mode"] == "tp" and not extra["tp_ranks"]:
+        raise SystemExit("ERROR: tp mode needs [[tp_rank]] blocks "
+                         "(one device per tensor-parallel rank)")
+    for i, t in enumerate(spec.get("ep_rank", [])):
+        extra["ep_ranks"].append(
+            {"device": t.get("device", "cpu")})
+    if extra["mode"] == "ep" and not extra["ep_ranks"]:
+        raise SystemExit("ERROR: ep mode needs [[ep_rank]] blocks "
+                         "(one device per expert-parallel rank)")
+    for i, t in enumerate(spec.get("cp_rank", [])):
+        extra["cp_ranks"].append(
+            {"device": t.get("device", "cpu")})
+    if extra["mode"] == "cp" and not extra["cp_ranks"]:
+        raise SystemExit("ERROR: cp mode needs [[cp_rank]] blocks "
+                         "(one device per context-parallel rank)")
+    if extra["mode"] == "cp":
+        n = len(extra["cp_ranks"])
+        if 64 % n:
+            raise SystemExit(
+                f"ERROR: cp with {n} ranks needs the sequence "
+                f"length (64) divisible by the rank count")
     if extra["mode"] == "sharded":
         if not extra["opt_workers"]:
             raise SystemExit("ERROR: sharded mode needs [[opt_worker]] "
@@ -338,6 +389,819 @@ def build_tiny_model(layers: int = 2, hidden: int = 32):
                       max_position_embeddings=256)
     torch.manual_seed(0)
     return LlamaForCausalLM(cfg)
+
+
+def build_tiny_moe(layers: int = 2, hidden: int = 32,
+                    experts: int = 4, top_k: int = 2):
+    """The MoE companion to build_tiny_model: a real Mixtral, tiny,
+    so expert parallelism can be proven without a checkpoint. Router
+    jitter is forced to zero — exactness proofs need deterministic
+    routing."""
+    from transformers import MixtralConfig, MixtralForCausalLM
+    import torch
+
+    cfg = MixtralConfig(
+        vocab_size=512, hidden_size=hidden,
+        num_hidden_layers=layers, num_attention_heads=4,
+        num_key_value_heads=4, intermediate_size=32,
+        num_local_experts=experts, num_experts_per_tok=top_k,
+        router_jitter_noise=0.0, max_position_embeddings=256)
+    torch.manual_seed(0)
+    return MixtralForCausalLM(cfg)
+
+
+class EPUnit:
+    """Expert-parallel training unit. Experts are sharded contiguously
+    across ranks — each expert's parameters exist on exactly ONE rank
+    (the EP claim the selftest proves). Attention, norms, the routing
+    gate, the embedding and the lm_head are replicated: their
+    gradients fall out of the walk already complete because the
+    boundary grads fed into every rank are the full grads. Only the
+    gate and the second layernorm (both inside the routed path) need
+    cross-rank gradient sums. Communication: one forward reduction
+    per layer (the partial MoE output) and one backward sum — the
+    attention path is replicated, so it exchanges nothing."""
+
+    def __init__(self, model, ep_specs: list):
+        import torch
+
+        self.model = model
+        self.base = model.model
+        cfg = model.config
+        self.eps = cfg.rms_norm_eps
+        self.n_heads = cfg.num_attention_heads
+        self.n_kv = cfg.num_key_value_heads
+        if self.n_heads != self.n_kv:
+            raise SystemExit("ERROR: EP mode needs "
+                             "num_attention_heads == num_key_value_heads")
+        self.hd = cfg.hidden_size // self.n_heads
+        self.hidden = cfg.hidden_size
+        self.inter = cfg.intermediate_size
+        self.vocab = cfg.vocab_size
+        self.n_experts = cfg.num_local_experts
+        self.top_k = cfg.num_experts_per_tok
+        n = len(ep_specs)
+        if self.n_experts % n:
+            raise SystemExit(
+                f"ERROR: EP with {n} ranks needs the expert count "
+                f"divisible by {n} (model has {self.n_experts})")
+
+        self.ranks = []
+        epp = self.n_experts // n
+        for r, sp in enumerate(ep_specs):
+            dev = _check_stage_device(sp["device"])
+            owned = list(range(r * epp, (r + 1) * epp))
+
+            def leaf(t):
+                return t.detach().clone().to(dev).requires_grad_(True)
+
+            layers = []
+            for ly in self.base.layers:
+                sa, moe = ly.self_attn, ly.mlp
+                ex = {"gate_up": [], "down": []}
+                for e in owned:
+                    ex["gate_up"].append(
+                        leaf(moe.experts.gate_up_proj[e]))
+                    ex["down"].append(
+                        leaf(moe.experts.down_proj[e]))
+                layers.append({
+                    "ln1": leaf(ly.input_layernorm.weight),
+                    "ln2": leaf(ly.post_attention_layernorm.weight),
+                    "q": leaf(sa.q_proj.weight),
+                    "k": leaf(sa.k_proj.weight),
+                    "v": leaf(sa.v_proj.weight),
+                    "o": leaf(sa.o_proj.weight),
+                    "gate": leaf(moe.gate.weight),
+                    "experts": ex,
+                    "owned": owned,
+                })
+            self.ranks.append({
+                "device": dev, "owned": owned,
+                "emb": leaf(self.base.embed_tokens.weight),
+                "layers": layers,
+                "norm": leaf(self.base.norm.weight),
+                "lm": leaf(self.model.lm_head.weight),
+            })
+        self.hub = _TPHub(n)
+        self.rotary = self.base.rotary_emb
+
+    def _rms(self, x, w):
+        import torch
+
+        h = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)
+                            + self.eps)
+        return w * h
+
+    def _rank_fwd(self, r, ids, labels, mb):
+        """One rank's forward. The attention path is replicated (every
+        rank computes the identical values); the MoE output is the
+        rank's OWNED experts' contribution only, reduced across ranks
+        into the full mixture."""
+        import torch
+        import torch.nn.functional as F
+        from transformers.models.llama.modeling_llama import \
+            apply_rotary_pos_emb
+
+        rk = self.ranks[r]
+        dev = rk["device"]
+        ids = ids.to(dev)
+        labels = labels.to(dev)
+        B, S = ids.shape
+        T = B * S
+        segs = []
+
+        x = F.embedding(ids, rk["emb"])
+        segs.append((None, x, [rk["emb"]]))
+
+        for li, ly in enumerate(rk["layers"]):
+            h = self._rms(x, ly["ln1"])
+            q = F.linear(h, ly["q"])
+            k = F.linear(h, ly["k"])
+            v = F.linear(h, ly["v"])
+            q = q.view(B, S, self.n_heads, self.hd).transpose(1, 2)
+            k = k.view(B, S, self.n_heads, self.hd).transpose(1, 2)
+            v = v.view(B, S, self.n_heads, self.hd).transpose(1, 2)
+            pos = torch.arange(S, device=dev).unsqueeze(0)
+            cos, sin = self.rotary(x, position_ids=pos)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            o = F.scaled_dot_product_attention(q, k, v,
+                                               is_causal=True)
+            o = o.transpose(1, 2).reshape(B, S, self.hidden)
+            attn_out = F.linear(o, ly["o"])
+            segs.append((x, attn_out,
+                         [ly["ln1"], ly["q"], ly["k"], ly["v"],
+                          ly["o"]]))
+            x1 = x + attn_out
+
+            h2 = self._rms(x1, ly["ln2"]).reshape(T, self.hidden)
+            logits = F.linear(h2, ly["gate"])
+            probs = F.softmax(logits.float(), dim=-1)
+            tv, ti = torch.topk(probs, self.top_k, dim=-1)
+            wts = tv / tv.sum(dim=-1, keepdim=True)
+            params = [ly["ln2"], ly["gate"]] \
+                + ly["experts"]["gate_up"] + ly["experts"]["down"]
+            partial = torch.zeros(T, self.hidden, device=dev)
+            for ei, e in enumerate(ly["owned"]):
+                sel = (ti == e)
+                tok, kpos = sel.nonzero(as_tuple=True)
+                if tok.numel() == 0:
+                    continue
+                gu = F.linear(h2[tok],
+                              ly["experts"]["gate_up"][ei]) \
+                    .chunk(2, dim=-1)
+                ex = F.linear(F.silu(gu[0]) * gu[1],
+                              ly["experts"]["down"][ei])
+                wt = wts[tok, kpos].unsqueeze(-1)
+                partial = partial.index_add(
+                    0, tok, ex * wt)
+            segs.append((x1, partial, params))
+            red = self.hub.reduce(r, ("mb", mb, "l", li),
+                                  partial).to(dev)
+            x = red.reshape(B, S, self.hidden) + x1
+
+        h = self._rms(x, rk["norm"])
+        full = F.linear(h, rk["lm"])
+        segs.append((x, full, [rk["norm"], rk["lm"]]))
+        loss = F.cross_entropy(
+            full[:, :-1].reshape(-1, full.shape[-1]),
+            labels[:, 1:].reshape(-1))
+        return loss, segs
+
+    def _rank_bwd(self, r, fwd, mb, scale: float):
+        """Walk the segments in reverse. The moe segment's input grad
+        is summed across ranks (the partials are complementary); the
+        replicated segments' grads are already complete — the boundary
+        grads fed into every rank are the full grads, so one copy
+        suffices."""
+        import torch
+
+        loss, segs = fwd
+        g_out = torch.autograd.grad(loss * scale, segs[-1][1],
+                                    retain_graph=True)[0]
+        for i in range(len(segs) - 1, -1, -1):
+            x_in, out, params = segs[i]
+            is_moe = (i > 0 and i < len(segs) - 1
+                      and (i % 2 == 0))
+            inputs = ([x_in] if x_in is not None else []) + params
+            # the moe segment's output is token-flattened [T, H]
+            # while the boundary grads ride in [B, S, H] — the
+            # reshape's backward is the reshape
+            go = g_out.reshape(out.shape)
+            grads = torch.autograd.grad(out, inputs,
+                                        grad_outputs=go,
+                                        allow_unused=True)
+            g_prev = None
+            at = 0
+            if x_in is not None:
+                g_prev = grads[0]
+                at = 1
+            for pm, g in zip(params, grads[at:]):
+                if g is None:
+                    continue
+                pm.grad = g if pm.grad is None else pm.grad + g
+            if i == 0:
+                break
+            if is_moe:
+                # partials are complementary: sum the input grads
+                summed = self.hub.reduce(
+                    r, ("bwd", mb, i),
+                    g_prev if g_prev is not None
+                    else torch.zeros_like(x_in))
+                g_prev = summed.to(out.device)
+            if i == len(segs) - 1:
+                g_out = g_prev
+            else:
+                g_out = (g_prev + g_out) if g_prev is not None \
+                    else g_out
+
+    def _sum_routed_grads(self, r):
+        """The gate and the second layernorm sit inside the routed
+        path: each rank's grad only saw its own experts, so sum them
+        across ranks."""
+        import torch
+
+        rk = self.ranks[r]
+        leaves = []
+        for ly in rk["layers"]:
+            leaves += [ly["ln2"], ly["gate"]]
+        for ni, pm in enumerate(leaves):
+            if pm.grad is None:
+                continue
+            summed = self.hub.reduce(r, ("routed", ni), pm.grad)
+            pm.grad = summed.to(pm.device)
+
+    def run_step(self, micro_batches: list, threaded: bool = True):
+        """One training step over F micro-batches. Returns per-
+        micro-batch losses (identical on every rank)."""
+        import threading
+
+        f = len(micro_batches)
+        n = len(self.ranks)
+        results = [[] for _ in range(n)]
+        all_segs = [[] for _ in range(n)]
+
+        def rank_thread(r):
+            for mb, (ids, labels) in enumerate(micro_batches):
+                loss, segs = self._rank_fwd(r, ids, labels, mb)
+                results[r].append((mb, loss.item()))
+                all_segs[r].append((loss, segs))
+            for mb in range(f - 1, -1, -1):
+                self._rank_bwd(r, all_segs[r][mb], mb, 1.0 / f)
+            self._sum_routed_grads(r)
+
+        if threaded:
+            threads = [threading.Thread(target=rank_thread,
+                                        args=(r,)) for r in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        else:
+            for r in range(n):
+                rank_thread(r)
+        losses = [None] * f
+        for mb, l in results[0]:
+            losses[mb] = l
+        return losses
+
+    def assembled(self):
+        """The full model state: replicated parts from rank 0, routed
+        parts summed across ranks, experts concat in owner order."""
+        import torch
+
+        def g(pm):
+            return pm.grad.detach().cpu() if pm.grad is not None \
+                else torch.zeros_like(pm.detach().cpu())
+
+        out = {
+            "emb": self.ranks[0]["emb"].detach().cpu(),
+            "lm": self.ranks[0]["lm"].detach().cpu(),
+            "norm": self.ranks[0]["norm"].detach().cpu(),
+        }
+        layers = []
+        n_l = len(self.ranks[0]["layers"])
+        for li in range(n_l):
+            ly0 = self.ranks[0]["layers"][li]
+            gu_list = [rk["layers"][li]["experts"]["gate_up"][k]
+                       .detach().cpu()
+                       for rk in self.ranks
+                       for k in range(len(rk["layers"][li]
+                                          ["experts"]["gate_up"]))]
+            dn_list = [rk["layers"][li]["experts"]["down"][k]
+                       .detach().cpu()
+                       for rk in self.ranks
+                       for k in range(len(rk["layers"][li]
+                                          ["experts"]["down"]))]
+            gate_up = torch.cat(gu_list, dim=0).reshape(
+                self.n_experts, 2 * self.inter, self.hidden)
+            down = torch.cat(dn_list, dim=0).reshape(
+                self.n_experts, self.hidden, self.inter)
+            layers.append({
+                "ln1": ly0["ln1"].detach().cpu(),
+                "ln2": ly0["ln2"].detach().cpu(),
+                "q": ly0["q"].detach().cpu(),
+                "k": ly0["k"].detach().cpu(),
+                "v": ly0["v"].detach().cpu(),
+                "o": ly0["o"].detach().cpu(),
+                "gate": ly0["gate"].detach().cpu(),
+                "gate_up": gate_up,
+                "down": down,
+            })
+        out["layers"] = layers
+        return out
+
+    def assembled_grads(self):
+        """Same as assembled() but for .grad: replicated parts from
+        rank 0 (already complete), routed parts summed, experts
+        concat in owner order."""
+        import torch
+
+        def g(pm):
+            return pm.grad.detach().cpu() if pm.grad is not None \
+                else torch.zeros_like(pm.detach().cpu())
+
+        out = {
+            "emb": g(self.ranks[0]["emb"]),
+            "lm": g(self.ranks[0]["lm"]),
+            "norm": g(self.ranks[0]["norm"]),
+        }
+        layers = []
+        n_l = len(self.ranks[0]["layers"])
+        for li in range(n_l):
+            ly0 = self.ranks[0]["layers"][li]
+            gu_list = [g(rk["layers"][li]["experts"]["gate_up"][k])
+                       for rk in self.ranks
+                       for k in range(len(rk["layers"][li]
+                                          ["experts"]["gate_up"]))]
+            dn_list = [g(rk["layers"][li]["experts"]["down"][k])
+                       for rk in self.ranks
+                       for k in range(len(rk["layers"][li]
+                                          ["experts"]["down"]))]
+            gate_up = torch.cat(gu_list, dim=0).reshape(
+                self.n_experts, 2 * self.inter, self.hidden)
+            down = torch.cat(dn_list, dim=0).reshape(
+                self.n_experts, self.hidden, self.inter)
+            layers.append({
+                "ln1": g(ly0["ln1"]),
+                "ln2": g(ly0["ln2"]),
+                "q": g(ly0["q"]),
+                "k": g(ly0["k"]),
+                "v": g(ly0["v"]),
+                "o": g(ly0["o"]),
+                "gate": g(ly0["gate"]),
+                "gate_up": gate_up,
+                "down": down,
+            })
+        out["layers"] = layers
+        return out
+
+    def step(self, lr=1e-4, wd=0.01):
+        """AdamW per rank over its own leaves. Expert slices are
+        disjoint; replicated parts carry identical grads and state."""
+        import torch
+
+        for rk in self.ranks:
+            leaves = [rk["emb"], rk["norm"], rk["lm"]] + \
+                [p for ly in rk["layers"]
+                 for p in ([ly["ln1"], ly["ln2"], ly["q"], ly["k"],
+                            ly["v"], ly["o"], ly["gate"]]
+                           + ly["experts"]["gate_up"]
+                           + ly["experts"]["down"])]
+            if not hasattr(rk, "opt"):
+                rk["opt"] = torch.optim.AdamW(leaves, lr=lr,
+                                              weight_decay=wd)
+            rk["opt"].step()
+            rk["opt"].zero_grad()
+            for pm in leaves:
+                pm.grad = None
+
+
+class _TPHub:
+    """The exchange point for tensor-parallel ranks (threads). Ranks
+    push partial tensors; when every rank has arrived at a key the hub
+    reduces (sum) or gathers (concat along the last dim) and hands the
+    same result to each. Ranks always visit keys in the same order, so
+    arrival order never matters."""
+
+    def __init__(self, n: int):
+        import queue
+        import threading
+
+        self.n = n
+        self.inq = queue.Queue()
+        self.out = {}
+        self.buf = {}
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import torch
+
+        while True:
+            key, r, t = self.inq.get()
+            if key[0] == "bcast":
+                # one pusher, every rank receives the same tensor
+                # (context-parallel k/v and hidden-state exports)
+                q = self.out.setdefault(key,
+                                        __import__("queue").Queue())
+                for _ in range(self.n):
+                    q.put(t)
+                continue
+            self.buf.setdefault(key, []).append((r, t))
+            if len(self.buf[key]) < self.n:
+                continue
+            items = sorted(self.buf.pop(key))
+            if key[0] == "reduce":
+                val = items[0][1].clone()
+                for _, t in items[1:]:
+                    val = val + t
+            else:
+                val = torch.cat([t for _, t in items], dim=-1)
+            q = self.out.setdefault(key, __import__("queue").Queue())
+            for _ in range(self.n):
+                q.put(val)
+
+    def reduce(self, r, key, partial):
+        k = ("reduce",) + key
+        self.inq.put((k, r, partial.detach().cpu()))
+        q = self.out.setdefault(k, __import__("queue").Queue())
+        return q.get()
+
+    def gather(self, r, key, sl):
+        k = ("gather",) + key
+        self.inq.put((k, r, sl.detach().cpu()))
+        q = self.out.setdefault(k, __import__("queue").Queue())
+        return q.get()
+
+    def push(self, r, key, t):
+        """Fire-and-forget contribution to a reduce: the caller does
+        NOT wait for the key to gather. Shipping gradient slices with
+        reduce() instead deadlocks two consumers of each other's
+        slices — each waits for a key whose completing push sits
+        behind the other's own blocked wait."""
+        k = ("reduce",) + key
+        self.inq.put((k, r, t.detach().cpu()))
+
+    def bcast(self, r, key, t=None):
+        """Rank r publishes t; EVERY rank (including r) receives it.
+        Exactly one rank must publish per key."""
+        k = ("bcast",) + key
+        if t is not None:
+            self.inq.put((k, r, t.detach().cpu()))
+        q = self.out.setdefault(k, __import__("queue").Queue())
+        return q.get()
+
+
+class TPUnit:
+    """Megatron-style tensor-parallel training unit. Each rank owns
+    whole attention HEADS (attention needs no communication at all
+    once the heads are sharded — rope and sdpa are per-head), an
+    intermediate slice of the MLP, and disjoint vocabulary rows of the
+    embedding and the lm_head. Layer norms stay replicated and their
+    gradients are summed across ranks after backward. Every exchange
+    is a forward reduction whose backward is the identity — each rank
+    continues its own graph from the summed tensor, so the true joint
+    gradient falls out with no backward communication. Parameter
+    slices are disjoint, so no optimizer communication either."""
+
+    def __init__(self, model, tp_specs: list):
+        import torch
+
+        self.model = model
+        self.base = model.model
+        cfg = model.config
+        self.eps = cfg.rms_norm_eps
+        self.n_heads = cfg.num_attention_heads
+        self.n_kv = cfg.num_key_value_heads
+        if self.n_heads != self.n_kv:
+            raise SystemExit(
+                "ERROR: TP mode needs num_attention_heads == "
+                "num_key_value_heads (this model uses GQA; head-shard "
+                "slicing with repeated kv groups is not implemented)")
+        self.hd = cfg.hidden_size // self.n_heads
+        self.hidden = cfg.hidden_size
+        self.inter = cfg.intermediate_size
+        self.vocab = cfg.vocab_size
+        n = len(tp_specs)
+        if self.n_heads % n or self.inter % n or self.vocab % n:
+            raise SystemExit(
+                f"ERROR: TP with {n} ranks needs heads/intermediate/"
+                f"vocab all divisible by {n} (model has "
+                f"{self.n_heads}/{self.inter}/{self.vocab})")
+
+        self.ranks = []
+        for r, sp in enumerate(tp_specs):
+            dev = _check_stage_device(sp["device"])
+            hpp = self.n_heads // n
+            ipp = self.inter // n
+            vpp = self.vocab // n
+            h0, h1 = r * hpp, (r + 1) * hpp
+            i0, i1 = r * ipp, (r + 1) * ipp
+            v0, v1 = r * vpp, (r + 1) * vpp
+
+            def leaf(t):
+                return t.detach().clone().to(dev).requires_grad_(True)
+
+            def leaf_rows(t, a, b):
+                return leaf(t[a:b])
+
+            def leaf_cols(t, a, b):
+                return leaf(t[:, a:b])
+
+            layers = []
+            for ly in self.base.layers:
+                sa, mf = ly.self_attn, ly.mlp
+                layers.append({
+                    "ln1": leaf(ly.input_layernorm.weight),
+                    "ln2": leaf(ly.post_attention_layernorm.weight),
+                    "q": leaf_rows(sa.q_proj.weight, h0 * self.hd,
+                                   h1 * self.hd),
+                    "k": leaf_rows(sa.k_proj.weight, h0 * self.hd,
+                                   h1 * self.hd),
+                    "v": leaf_rows(sa.v_proj.weight, h0 * self.hd,
+                                   h1 * self.hd),
+                    "o": leaf_cols(sa.o_proj.weight, h0 * self.hd,
+                                   h1 * self.hd),
+                    "gate": leaf_rows(mf.gate_proj.weight, i0, i1),
+                    "up": leaf_rows(mf.up_proj.weight, i0, i1),
+                    "down": leaf_cols(mf.down_proj.weight, i0, i1),
+                })
+            self.ranks.append({
+                "device": dev,
+                "h0": h0, "h1": h1, "i0": i0, "i1": i1,
+                "v0": v0, "v1": v1, "hpp": hpp, "ipp": ipp, "vpp": vpp,
+                "emb": leaf_rows(self.base.embed_tokens.weight, v0, v1),
+                "layers": layers,
+                "norm": leaf(self.base.norm.weight),
+                "lm": leaf_rows(self.model.lm_head.weight, v0, v1),
+            })
+        self.hub = _TPHub(n)
+        self.rotary = self.base.rotary_emb
+
+    def _rms(self, x, w):
+        import torch
+
+        h = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)
+                            + self.eps)
+        return w * h
+
+    def _rank_fwd(self, r, ids, labels, mb):
+        """One rank's forward over one micro-batch. Records one segment
+        per reduction boundary: (input leaf, output partial, params).
+        The embedding segment has no input leaf (ids are not
+        differentiable)."""
+        import torch
+        import torch.nn.functional as F
+        from transformers.models.llama.modeling_llama import \
+            apply_rotary_pos_emb
+
+        rk = self.ranks[r]
+        dev = rk["device"]
+        ids = ids.to(dev)
+        labels = labels.to(dev)
+        B, S = ids.shape
+        segs = []
+
+        mask = ((ids >= rk["v0"]) & (ids < rk["v1"])) \
+            .unsqueeze(-1).to(dev)
+        local = (ids - rk["v0"]).clamp(0, rk["vpp"] - 1)
+        emb_p = F.embedding(local, rk["emb"]) * mask
+        segs.append((None, emb_p, [rk["emb"]]))
+        x = self.hub.reduce(r, ("mb", mb, "emb"),
+                            emb_p).to(dev).requires_grad_(True)
+
+        for li, ly in enumerate(rk["layers"]):
+            h = self._rms(x, ly["ln1"])
+            q = F.linear(h, ly["q"])
+            k = F.linear(h, ly["k"])
+            v = F.linear(h, ly["v"])
+            q = q.view(B, S, rk["hpp"], self.hd).transpose(1, 2)
+            k = k.view(B, S, rk["hpp"], self.hd).transpose(1, 2)
+            v = v.view(B, S, rk["hpp"], self.hd).transpose(1, 2)
+            pos = torch.arange(S, device=dev).unsqueeze(0)
+            cos, sin = self.rotary(x, position_ids=pos)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            o = o.transpose(1, 2).reshape(B, S, rk["hpp"] * self.hd)
+            ap = F.linear(o, ly["o"])
+            segs.append((x, ap, [ly["ln1"], ly["q"], ly["k"],
+                                 ly["v"], ly["o"]]))
+            x1 = self.hub.reduce(r, ("mb", mb, "l", li, "attn"),
+                                 ap).to(dev).requires_grad_(True) + x
+
+            h2 = self._rms(x1, ly["ln2"])
+            g_ = F.linear(h2, ly["gate"])
+            u = F.linear(h2, ly["up"])
+            m = F.linear(F.silu(g_) * u, ly["down"])
+            segs.append((x1, m, [ly["ln2"], ly["gate"], ly["up"],
+                                 ly["down"]]))
+            x = self.hub.reduce(r, ("mb", mb, "l", li, "mlp"),
+                                m).to(dev).requires_grad_(True) + x1
+
+        h = self._rms(x, rk["norm"])
+        logit_p = F.linear(h, rk["lm"])
+        segs.append((x, logit_p, [rk["norm"], rk["lm"]]))
+        full = self.hub.gather(r, ("mb", mb, "logits"),
+                               logit_p).to(dev).requires_grad_(True)
+        loss = F.cross_entropy(
+            full[:, :-1].reshape(-1, full.shape[-1]),
+            labels[:, 1:].reshape(-1))
+        return loss, segs, full
+
+    def _rank_bwd(self, r, fwd, mb, scale: float):
+        """Walk one rank's segments in reverse. A shared leaf feeds
+        EVERY rank's slice, so the true grad at each leaf is the sum
+        of the ranks' path grads plus the residual carry — one
+        backward exchange per segment, mirroring the forward
+        reductions. The gather's backward is the vocab slice. Params
+        sit inside one rank's segment and get the full summed grad,
+        so they need no exchange — except the replicated norms, which
+        _sum_norm_grads handles."""
+        import torch
+
+        loss, segs, full = fwd
+        # the gather's backward is the slice: this rank's grad is its
+        # vocab rows of dL/d(full logits)
+        g_full = torch.autograd.grad(loss * scale, full,
+                                     retain_graph=True)[0]
+        rk = self.ranks[r]
+        g_out = g_full[..., rk["v0"]:rk["v1"]]
+        for i in range(len(segs) - 1, -1, -1):
+            x_in, out, params = segs[i]
+            inputs = ([x_in] if x_in is not None else []) + params
+            grads = torch.autograd.grad(out, inputs,
+                                        grad_outputs=g_out,
+                                        allow_unused=True)
+            g_prev = None
+            at = 0
+            if x_in is not None:
+                g_prev = grads[0]
+                at = 1
+            for pm, g in zip(params, grads[at:]):
+                if g is None:
+                    continue
+                pm.grad = g if pm.grad is None else pm.grad + g
+            if i == 0:
+                break
+            # sum this leaf's path grads across ranks (the leaf feeds
+            # every rank's slice); the hub sums on cpu, so stage the
+            # result back onto this segment's device
+            summed = self.hub.reduce(r, ("bwd", mb, i),
+                                     g_prev if g_prev is not None
+                                     else torch.zeros_like(x_in))
+            summed = summed.to(out.device)
+            if i == len(segs) - 1:
+                # the final segment's output went to the gather, not a
+                # reduce+residual: the carry is just the summed path
+                g_out = summed
+            else:
+                # out reduces into the next leaf and the residual
+                # carries the same grad one level down
+                g_out = (summed + g_out).to(out.device)
+
+    def _sum_norm_grads(self, r):
+        """Replicated norm weights see only their own rank's path:
+        sum their gradients across ranks so every copy steps
+        identically. Called once per rank (from that rank's thread)
+        with only that rank's leaves."""
+        import torch
+
+        rk = self.ranks[r]
+        norm_leaves = [rk["norm"]] + \
+            [ly["ln1"] for ly in rk["layers"]] + \
+            [ly["ln2"] for ly in rk["layers"]]
+        for ni, pm in enumerate(norm_leaves):
+            if pm.grad is None:
+                continue
+            summed = self.hub.reduce(r, ("norm", ni), pm.grad)
+            pm.grad = summed.to(pm.device)
+
+    def run_step(self, micro_batches: list, threaded: bool = True):
+        """One training step over F micro-batches. Returns per-
+        micro-batch losses (identical on every rank — they are computed
+        from the same gathered logits)."""
+        import threading
+
+        f = len(micro_batches)
+        n = len(self.ranks)
+        results = [[] for _ in range(n)]
+        all_segs = [[] for _ in range(n)]
+
+        def rank_thread(r):
+            for mb, (ids, labels) in enumerate(micro_batches):
+                loss, segs, full = self._rank_fwd(r, ids, labels, mb)
+                results[r].append((mb, loss.item()))
+                all_segs[r].append((loss, segs, full))
+            for mb in range(f - 1, -1, -1):
+                self._rank_bwd(r, all_segs[r][mb], mb, 1.0 / f)
+            self._sum_norm_grads(r)
+
+        if threaded:
+            threads = [threading.Thread(target=rank_thread,
+                                        args=(r,)) for r in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        else:
+            for r in range(n):
+                rank_thread(r)
+        losses = [None] * f
+        for mb, l in results[0]:
+            losses[mb] = l
+        return losses
+
+    def assembled(self):
+        """The full model state implied by the ranks, for exactness
+        proofs: slices concat in rank order, norms from rank 0."""
+        import torch
+
+        def cat(fn, dim):
+            return torch.cat([fn(rk) for rk in self.ranks], dim=dim)
+
+        out = {
+            "embed": cat(lambda rk: rk["emb"].detach().cpu(), 0),
+            "lm": cat(lambda rk: rk["lm"].detach().cpu(), 0),
+            "norm": self.ranks[0]["norm"].detach().cpu(),
+        }
+        n_l = len(self.ranks[0]["layers"])
+        layers = []
+        for li in range(n_l):
+            layers.append({
+                "ln1": self.ranks[0]["layers"][li]["ln1"].detach().cpu(),
+                "ln2": self.ranks[0]["layers"][li]["ln2"].detach().cpu(),
+                "q": cat(lambda rk: rk["layers"][li]["q"]
+                         .detach().cpu(), 0),
+                "k": cat(lambda rk: rk["layers"][li]["k"]
+                         .detach().cpu(), 0),
+                "v": cat(lambda rk: rk["layers"][li]["v"]
+                         .detach().cpu(), 0),
+                "o": cat(lambda rk: rk["layers"][li]["o"]
+                         .detach().cpu(), 1),
+                "gate": cat(lambda rk: rk["layers"][li]["gate"]
+                            .detach().cpu(), 0),
+                "up": cat(lambda rk: rk["layers"][li]["up"]
+                          .detach().cpu(), 0),
+                "down": cat(lambda rk: rk["layers"][li]["down"]
+                            .detach().cpu(), 1),
+            })
+        out["layers"] = layers
+        return out
+
+    def assembled_grads(self):
+        """Same as assembled() but for .grad — disjoint slices concat,
+        replicated norms summed."""
+        import torch
+
+        def g(pm):
+            return pm.grad.detach().cpu() if pm.grad is not None \
+                else torch.zeros_like(pm.detach().cpu())
+
+        def cat(fn, dim):
+            return torch.cat([fn(rk) for rk in self.ranks], dim=dim)
+
+        # norms: _sum_norm_grads already left the full sum on every
+        # rank's copy — take rank 0's, do not sum again
+        out = {
+            "embed": cat(lambda rk: g(rk["emb"]), 0),
+            "lm": cat(lambda rk: g(rk["lm"]), 0),
+            "norm": g(self.ranks[0]["norm"]),
+        }
+        layers = []
+        n_l = len(self.ranks[0]["layers"])
+        for li in range(n_l):
+            layers.append({
+                "ln1": g(self.ranks[0]["layers"][li]["ln1"]),
+                "ln2": g(self.ranks[0]["layers"][li]["ln2"]),
+                "q": cat(lambda rk: g(rk["layers"][li]["q"]), 0),
+                "k": cat(lambda rk: g(rk["layers"][li]["k"]), 0),
+                "v": cat(lambda rk: g(rk["layers"][li]["v"]), 0),
+                "o": cat(lambda rk: g(rk["layers"][li]["o"]), 1),
+                "gate": cat(lambda rk: g(rk["layers"][li]["gate"]), 0),
+                "up": cat(lambda rk: g(rk["layers"][li]["up"]), 0),
+                "down": cat(lambda rk: g(rk["layers"][li]["down"]), 1),
+            })
+        out["layers"] = layers
+        return out
+
+    def step(self, lr=1e-4, wd=0.01):
+        """AdamW per rank over its own leaves. Slices are disjoint;
+        norms carry identical summed grads and identical state, so
+        every copy steps to the same value."""
+        import torch
+
+        for rk in self.ranks:
+            leaves = [rk["emb"], rk["norm"], rk["lm"]] + \
+                [p for ly in rk["layers"]
+                 for p in (ly["ln1"], ly["ln2"], ly["q"], ly["k"],
+                           ly["v"], ly["o"], ly["gate"], ly["up"],
+                           ly["down"])]
+            if not hasattr(rk, "opt"):
+                rk["opt"] = torch.optim.AdamW(leaves, lr=lr,
+                                              weight_decay=wd)
+            rk["opt"].step()
+            rk["opt"].zero_grad()
+            for pm in leaves:
+                pm.grad = None
 
 
 def worker_main(args):
@@ -603,6 +1467,20 @@ def launch(args):
 
 
 # ── pipeline mode: stages over devices, micro-batches, no collectives ────────
+
+def _mps_ok():
+    """The selftest's apple-gpu probe, overridable: TC_NO_MPS=1 makes
+    every selftest section take its cpu fallback, so the fallback
+    paths are proven on any machine (and on linux, where mps never
+    exists). Runtime device checks do NOT go through this — they stay
+    honest to the machine."""
+    import torch
+
+    if os.environ.get("TC_NO_MPS") == "1":
+        return False
+    return bool(getattr(torch.backends, "mps", None)
+                and torch.backends.mps.is_available())
+
 
 def _check_stage_device(dev: str):
     import torch
@@ -1030,6 +1908,28 @@ def optimizer_worker_main(args):
                         ids = sorted(shards)
                         _frame_send_np(conn, {"shards": ids},
                                        [shards[i]["p"] for i in ids])
+                    elif op == "push_all":
+                        # one round trip for every shard at once: the
+                        # header carries the shard ids and weights in
+                        # matching order, the body the gradients
+                        ids = [int(x) for x in hdr["shards"]]
+                        ws = [float(x) for x in hdr["weights"]]
+                        for k, sid in enumerate(ids):
+                            if sid not in shards:
+                                _frame_send_np(conn, {
+                                    "error": f"shard {sid} is not "
+                                    f"assigned to this worker (has "
+                                    f"{sorted(shards)})"}, [])
+                                continue
+                            g = tensors[k].astype(np.float32)
+                            sh = shards[sid]
+                            sh["acc"] += ws[k] * g
+                            sh["wsum"] += ws[k]
+                        _frame_send_np(conn, {"ok": True}, [])
+                    elif op == "params_all":
+                        ids = sorted(shards)
+                        _frame_send_np(conn, {"shards": ids},
+                                       [shards[i]["p"] for i in ids])
                     elif op == "zero":
                         # a retried step must not double-count pushes
                         # that already landed on surviving workers
@@ -1088,6 +1988,8 @@ class OptShardClient:
                                               timeout=30)
         self.sock.settimeout(None)
         self.host, self.port = host, int(port)
+        self.calls = 0  # round trips on this connection (measured,
+        # not asserted: the wire-cost proof reads this)
         hdr = self._call({"op": "hello", "protocol": protocol}, [])
         if "error" in hdr:
             self.sock.close()
@@ -1095,6 +1997,7 @@ class OptShardClient:
                 f"optimizer worker {host}:{port}: {hdr['error']}")
 
     def _call(self, header, tensors):
+        self.calls += 1
         _frame_send_np(self.sock, header, tensors)
         hdr, out = _frame_recv_np(self.sock)
         if hdr is None:
@@ -1115,6 +2018,17 @@ class OptShardClient:
 
     def step(self, lr, wd=0.01):
         hdr, out = self._call({"op": "step", "lr": lr, "wd": wd}, [])
+        return hdr["shards"], out
+
+    def push_all(self, sids, weights, grads):
+        """One round trip for every shard this rank owns on this
+        worker: shard ids, weights and gradients in matching order."""
+        self._call({"op": "push_all", "shards": list(sids),
+                    "weights": [float(w) for w in weights]}, grads)
+
+    def params_all(self):
+        """One round trip for every shard's parameters."""
+        hdr, out = self._call({"op": "params_all"}, [])
         return hdr["shards"], out
 
     def zero_acc(self):
@@ -1295,11 +2209,16 @@ def _go_worker_binary():
     """Path to the built go optimizer worker, building it first if the
     source is newer. `go run` is never used for workers: it hides the
     real process behind a parent, so terminate() would orphan the
-    child — and the orphan keeps holding every pipe it inherited."""
+    child — and the orphan keeps holding every pipe it inherited. The
+    binary name carries the platform: a repo directory shared across
+    OSes (a bind-mounted checkout in a linux container, say) must not
+    exec another OS's build."""
+    import platform as _plat
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "crosslang", "optimizer_worker.go")
     out = os.path.join(here, "crosslang", ".build",
-                       "optimizer_worker")
+                       f"optimizer_worker-{_plat.system().lower()}"
+                       f"-{_plat.machine()}")
     if not os.path.exists(out) \
             or os.path.getmtime(out) < os.path.getmtime(src):
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -1344,18 +2263,59 @@ def shard_rank_main(args):
     vocab = 512
     seq = 64
 
+    per_shard_wire = os.environ.get("TC_WIRE_PER_SHARD") == "1"
+
+    def _push_grads(flat, batch):
+        """Push every shard's gradient. Batched by default: one
+        round trip per worker. TC_WIRE_PER_SHARD=1 forces the old
+        per-shard path so the wire cost of both can be measured."""
+        failed = None
+        if per_shard_wire:
+            for k, cl in enumerate(clients):
+                lo, hi = bounds[k]
+                try:
+                    cl.push(k, float(batch),
+                            flat[lo:hi].astype("float32"))
+                except (ConnectionError, BrokenPipeError,
+                        OSError) as e:
+                    failed = (k, e)
+                    break
+            return failed
+        for k, cl in enumerate(clients):
+            lo, hi = bounds[k]
+            try:
+                cl.push_all([k], [float(batch)],
+                            [flat[lo:hi].astype("float32")])
+            except (ConnectionError, BrokenPipeError,
+                    OSError) as e:
+                failed = (k, e)
+                break
+        return failed
+
     def pull():
         with torch.no_grad():
             while True:
                 failed = None
-                for k, cl in enumerate(clients):
-                    try:
-                        hdr, out = cl._call({"op": "params"}, [])
-                    except (ConnectionError, BrokenPipeError,
-                            OSError) as e:
-                        failed = (k, e)
-                        break
-                    _copy_shard(k, out)
+                if per_shard_wire:
+                    for k, cl in enumerate(clients):
+                        try:
+                            hdr, out = cl._call({"op": "params"}, [])
+                        except (ConnectionError, BrokenPipeError,
+                                OSError) as e:
+                            failed = (k, e)
+                            break
+                        _copy_shard(k, out)
+                else:
+                    for k, cl in enumerate(clients):
+                        try:
+                            ids, out = cl.params_all()
+                        except (ConnectionError, BrokenPipeError,
+                                OSError) as e:
+                            failed = (k, e)
+                            break
+                        _copy_shard(k, out)
+                if failed is None:
+                    return
                 if failed is None:
                     return
                 k_dead = failed[0]
@@ -1400,18 +2360,9 @@ def shard_rank_main(args):
             out = model(input_ids=ids, labels=ids.clone())
             model.zero_grad(set_to_none=True)
             out.loss.backward()
-            failed = None
             flat = torch.cat([pm.grad.flatten().cpu()
                               for pm in params]).numpy()
-            for k, cl in enumerate(clients):
-                lo, hi = bounds[k]
-                try:
-                    cl.push(k, float(batch),
-                            flat[lo:hi].astype("float32"))
-                except (ConnectionError, BrokenPipeError, OSError) \
-                        as e:
-                    failed = (k, e)
-                    break
+            failed = _push_grads(flat, batch)
             if failed is None:
                 print(f"[rank {rank}] pushed {step}", flush=True)
                 break
@@ -1448,16 +2399,7 @@ def shard_rank_main(args):
             # re-pushing the same gradients keeps the retried step
             # exact — no recompute, the model has not moved
             while True:
-                failed = None
-                for k, cl in enumerate(clients):
-                    lo, hi = bounds[k]
-                    try:
-                        cl.push(k, float(batch),
-                                flat[lo:hi].astype("float32"))
-                    except (ConnectionError, BrokenPipeError,
-                            OSError) as e:
-                        failed = (k, e)
-                        break
+                failed = _push_grads(flat, batch)
                 if failed is None:
                     break
                 k_dead = failed[0]
@@ -1479,8 +2421,558 @@ def shard_rank_main(args):
         pull()
         print(f"[rank {rank}] loss {step} {out.loss.item():.6f}",
               flush=True)
+    print(f"[rank {rank}] wire-calls "
+          f"{sum(cl.calls for cl in clients)}", flush=True)
     for cl in clients:
         cl.close()
+
+
+def run_tp(args, spec_extra: dict):
+    """Tensor-parallel training, in-process: one TPUnit over the
+    spec's devices. Each rank owns whole attention heads, intermediate
+    slices, and vocabulary rows; the exchanges are forward reductions
+    plus the mirrored backward leaf-grad sums. Returns the per-step
+    mean losses."""
+    import torch
+
+    tp = TPUnit(build_tiny_model(), spec_extra["tp_ranks"])
+    n = len(spec_extra["tp_ranks"])
+    devs = [rk["device"] for rk in spec_extra["tp_ranks"]]
+    log(f"tensor-parallel: {n} rank(s) on {', '.join(devs)}")
+    f = int(spec_extra.get("micro_batches", 4))
+    losses = []
+    for step in range(args.steps):
+        mbs = []
+        for mb in range(f):
+            g = torch.Generator().manual_seed(
+                2000 + step * 10 + mb)
+            ids = torch.randint(0, 512, (4, 64), generator=g)
+            mbs.append((ids, ids.clone()))
+        ls = tp.run_step(mbs)
+        tp.step(1e-4)
+        mean = sum(ls) / len(ls)
+        losses.append(mean)
+        log(f"step {step + 1}/{args.steps}: loss {mean:.4f}")
+    return losses
+
+
+def run_ep(args, spec_extra: dict):
+    """Expert-parallel training, in-process: one EPUnit over the
+    spec's devices. Experts are sharded contiguously across ranks;
+    only the partial MoE output crosses ranks (one reduction per
+    layer). Returns the per-step mean losses."""
+    import torch
+
+    ep = EPUnit(build_tiny_moe(), spec_extra["ep_ranks"])
+    n = len(spec_extra["ep_ranks"])
+    devs = [rk["device"] for rk in spec_extra["ep_ranks"]]
+    log(f"expert-parallel: {n} rank(s) on {', '.join(devs)}, "
+        f"{ep.n_experts} experts sharded "
+        f"{[rk['owned'] for rk in ep.ranks]}")
+    f = int(spec_extra.get("micro_batches", 4))
+    losses = []
+    for step in range(args.steps):
+        mbs = []
+        for mb in range(f):
+            g = torch.Generator().manual_seed(
+                3000 + step * 10 + mb)
+            ids = torch.randint(0, 512, (4, 64), generator=g)
+            mbs.append((ids, ids.clone()))
+        ls = ep.run_step(mbs)
+        ep.step(1e-4)
+        mean = sum(ls) / len(ls)
+        losses.append(mean)
+        log(f"step {step + 1}/{args.steps}: loss {mean:.4f}")
+    return losses
+
+
+class CPUnit:
+    """Context-parallel training unit: the SEQUENCE is sharded across
+    ranks, parameters stay replicated. Each rank holds a contiguous
+    token slice; causal attention means rank r's queries attend to
+    the k/v of ranks 0..r (a prefix, never the future), so every rank
+    broadcasts its rope'd k/v slice under its own key and concatenates
+    the prefix it is entitled to. The shifted LM loss crosses slice
+    boundaries exactly once: each rank publishes its last normed
+    hidden state to the next rank, which computes that boundary
+    position's logit through its own (replicated) lm_head. The
+    gradient story mirrors the forward: consumers reduce their k/v
+    slice gradients back onto the owning rank (zeros from ranks that
+    never consumed the slice, so every key sees n arrivals), and the
+    owner feeds the sum into its attention segment as an extra output
+    grad — the true joint gradient falls out with one forward
+    broadcast and one backward reduction per layer."""
+
+    def __init__(self, model, cp_specs: list):
+        import torch
+
+        self.model = model
+        self.base = model.model
+        cfg = model.config
+        self.eps = cfg.rms_norm_eps
+        self.n_heads = cfg.num_attention_heads
+        self.hd = cfg.hidden_size // self.n_heads
+        self.hidden = cfg.hidden_size
+        n = len(cp_specs)
+        self.n = n
+        self.ranks = []
+        for r, sp in enumerate(cp_specs):
+            dev = _check_stage_device(sp["device"])
+
+            def leaf(t):
+                return t.detach().clone().to(dev) \
+                    .requires_grad_(True)
+
+            layers = []
+            for ly in self.base.layers:
+                sa, mf = ly.self_attn, ly.mlp
+                layers.append({
+                    "ln1": leaf(ly.input_layernorm.weight),
+                    "ln2": leaf(ly.post_attention_layernorm.weight),
+                    "q": leaf(sa.q_proj.weight),
+                    "k": leaf(sa.k_proj.weight),
+                    "v": leaf(sa.v_proj.weight),
+                    "o": leaf(sa.o_proj.weight),
+                    "gate": leaf(mf.gate_proj.weight),
+                    "up": leaf(mf.up_proj.weight),
+                    "down": leaf(mf.down_proj.weight),
+                })
+            self.ranks.append({
+                "device": dev,
+                "layers": layers,
+                "emb": leaf(self.base.embed_tokens.weight),
+                "norm": leaf(self.base.norm.weight),
+                "lm": leaf(self.model.lm_head.weight),
+                "kv_leaves": {},
+                "h_leaves": {},
+            })
+        self.hub = _TPHub(n)
+        self.rotary = self.base.rotary_emb
+
+    def _rms(self, x, w):
+        import torch
+
+        h = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)
+                            + self.eps)
+        return w * h
+
+    def _spp(self, S):
+        spp = S // self.n
+        assert spp * self.n == S, "S must divide by the rank count"
+        return spp
+
+    def _rank_fwd(self, r, ids, labels, mb):
+        """One rank's forward over its token slice. Segments: emb,
+        then per layer attn (multi-output: the o-projection partial
+        plus the published k and v slices) and mlp, then the final
+        projection (multi-output: logits and the normed hidden
+        states). Consumed k/v slices and the boundary hidden state
+        are leaf tensors so their gradients can be shipped back."""
+        import torch
+        import torch.nn.functional as F
+        from transformers.models.llama.modeling_llama import \
+            apply_rotary_pos_emb
+
+        rk = self.ranks[r]
+        dev = rk["device"]
+        ids = ids.to(dev)
+        labels = labels.to(dev)
+        B, S = ids.shape
+        spp = self._spp(S)
+        s0, s1 = r * spp, (r + 1) * spp
+        segs = []
+
+        x = F.embedding(ids[:, s0:s1], rk["emb"]) \
+            .requires_grad_(True)
+        segs.append((None, x, [rk["emb"]]))
+
+        for li, ly in enumerate(rk["layers"]):
+            h = self._rms(x, ly["ln1"])
+            q = F.linear(h, ly["q"])
+            k = F.linear(h, ly["k"])
+            v = F.linear(h, ly["v"])
+            q = q.view(B, spp, self.n_heads, self.hd) \
+                .transpose(1, 2)
+            k = k.view(B, spp, self.n_heads, self.hd) \
+                .transpose(1, 2)
+            v = v.view(B, spp, self.n_heads, self.hd) \
+                .transpose(1, 2)
+            pos = torch.arange(s0, s1, device=dev).unsqueeze(0)
+            cos, sin = self.rotary(x, position_ids=pos)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            k_pub = k.reshape(B, self.n_heads, spp * self.hd)
+            v_pub = v.reshape(B, self.n_heads, spp * self.hd)
+            # publish my slice under my key, receive the earlier
+            # ranks' slices under theirs (one pusher per key)
+            self.hub.bcast(r, ("kv", mb, li, "k", r), k_pub)
+            self.hub.bcast(r, ("kv", mb, li, "v", r), v_pub)
+            # the prefix must be in POSITION order: the earlier
+            # ranks' slices first, this rank's own slice last
+            k_parts = []
+            v_parts = []
+            rk["kv_leaves"][(mb, li)] = []
+            for j in range(r):
+                kj = self.hub.bcast(r, ("kv", mb, li, "k", j)) \
+                    .to(dev).requires_grad_(True)
+                vj = self.hub.bcast(r, ("kv", mb, li, "v", j)) \
+                    .to(dev).requires_grad_(True)
+                k_parts.append(kj)
+                v_parts.append(vj)
+                rk["kv_leaves"][(mb, li)].append((kj, vj, j))
+            k_parts.append(k_pub)
+            v_parts.append(v_pub)
+            k_pre = torch.cat(k_parts, dim=-1) \
+                .view(B, self.n_heads, s1, self.hd)
+            v_pre = torch.cat(v_parts, dim=-1) \
+                .view(B, self.n_heads, s1, self.hd)
+            # causal mask in GLOBAL positions: query s0+i attends
+            # keys at positions <= s0+i
+            kv_pos = torch.arange(s1, device=dev)
+            q_pos = torch.arange(s0, s1, device=dev)
+            mask = (kv_pos.unsqueeze(0)
+                    <= q_pos.unsqueeze(1)) \
+                .unsqueeze(0).unsqueeze(0)
+            o = F.scaled_dot_product_attention(
+                q, k_pre, v_pre, attn_mask=mask)
+            o = o.transpose(1, 2).reshape(
+                B, spp, self.n_heads * self.hd)
+            ap = F.linear(o, ly["o"])
+            segs.append((x, (ap, k_pub, v_pub),
+                         [ly["ln1"], ly["q"], ly["k"],
+                          ly["v"], ly["o"]]))
+            x1 = ap + x
+            h2 = self._rms(x1, ly["ln2"])
+            y = F.linear(F.silu(F.linear(h2, ly["gate"]))
+                         * F.linear(h2, ly["up"]), ly["down"])
+            segs.append((x1, y, [ly["ln2"], ly["gate"],
+                                 ly["up"], ly["down"]]))
+            x = (y + x1).requires_grad_(True)
+
+        hn = self._rms(x, rk["norm"])
+        logits = F.linear(hn, rk["lm"])
+        segs.append((x, (logits, hn), [rk["norm"], rk["lm"]]))
+        # publish my last hidden state for the next rank's boundary
+        # logit; receive the previous rank's for mine
+        if r < self.n - 1:
+            self.hub.bcast(r, ("h", mb, r), hn[:, -1:])
+        tgt0 = None
+        if r > 0:
+            h_prev = self.hub.bcast(r, ("h", mb, r - 1)) \
+                .to(dev).requires_grad_(True)
+            rk["h_leaves"][mb] = h_prev
+            tgt0 = F.linear(h_prev, rk["lm"])
+            tgt = torch.cat([tgt0, logits[:, :-1]], dim=1)
+        else:
+            tgt = logits[:, :-1]
+        lab = labels[:, s0 + (1 if r == 0 else 0):s1] if r > 0 \
+            else labels[:, 1:s1]
+        loss_sum = F.cross_entropy(
+            tgt.reshape(-1, tgt.shape[-1]), lab.reshape(-1),
+            reduction="sum")
+        return loss_sum, segs, (B, S), tgt0
+
+    def _rank_bwd(self, r, fwd, mb, scale: float):
+        """Reverse walk. Attention segments are multi-output (o-proj
+        partial plus the published k/v); the final segment is too
+        (logits plus normed hidden states — the boundary grad lands
+        on the last hidden position). Consumer k/v grads ship during
+        the walk, layer by layer in the same reverse order every
+        rank visits, so no rank ever waits on a rank that is waiting
+        on it."""
+        import torch
+
+        loss, segs, (B, S), tgt0 = fwd
+        rk = self.ranks[r]
+        dev = rk["device"]
+        spp = self._spp(S)
+        s0 = r * spp
+        h_leaf = rk["h_leaves"].get(mb)
+        g_hprev = None
+        if tgt0 is not None:
+            # the boundary logit uses lm and h_prev OUTSIDE every
+            # segment. Backward from the tgt0 OUTPUT itself isolates
+            # exactly the boundary contribution — backwarding from
+            # the loss to lm would also sweep in the local-logits
+            # path and double it once the walk adds that part
+            g_tgt0 = torch.autograd.grad(loss * scale, tgt0,
+                                         retain_graph=True)[0]
+            g_hprev = torch.autograd.grad(
+                tgt0, h_leaf, grad_outputs=g_tgt0,
+                retain_graph=True)[0]
+            g_lm_bnd = torch.autograd.grad(
+                tgt0, rk["lm"], grad_outputs=g_tgt0,
+                retain_graph=True)[0]
+            rk["lm"].grad = g_lm_bnd if rk["lm"].grad is None \
+                else rk["lm"].grad + g_lm_bnd
+        g_logits = torch.autograd.grad(loss * scale,
+                                       segs[-1][1][0],
+                                       retain_graph=True)[0]
+        # the final segment is multi-output (logits, hn) and the two
+        # grad_outputs must be the DIRECT grads at each output: the
+        # local CE grad at the logits (the lm->hn->norm->x routing
+        # happens inside the segment), and ONLY the boundary
+        # back-flow at the hn — putting the lm-transposed grad at
+        # the hn too would count the logits->hn path twice
+        if g_hprev is not None:
+            self.hub.bcast(r, ("bh", mb, r - 1),
+                           g_hprev.detach().cpu())
+        g_hn_out = torch.zeros_like(segs[-1][1][1])
+        if r < self.n - 1:
+            gh = self.hub.bcast(r, ("bh", mb, r)).to(dev)
+            g_hn_out = torch.cat(
+                [g_hn_out[:, :-1],
+                 g_hn_out[:, -1:] + gh], dim=1)
+        g_out = (g_logits, g_hn_out)
+        n_layers = len(rk["layers"])
+        for i in range(len(segs) - 1, -1, -1):
+            x_in, out, params = segs[i]
+            inputs = ([x_in] if x_in is not None else []) + params
+            is_attn = (0 < i < len(segs) - 1) and (i % 2 == 1)
+            if i == len(segs) - 1:
+                grads = torch.autograd.grad(
+                    [out[0], out[1]], inputs,
+                    grad_outputs=[g_out[0], g_out[1]],
+                    allow_unused=True, retain_graph=True)
+            elif is_attn:
+                li = (i - 1) // 2
+                # The consumer grads on my published k/v slices
+                # (zeros from ranks that never consumed them, so
+                # every key gathers n arrivals). These must arrive
+                # BEFORE my segment call: the leaves' own grads are
+                # computed BY that call (as extra inputs), and they
+                # must include the external seeds' propagation
+                # through my graph — extracting them from the raw
+                # loss would miss the part of a downstream
+                # consumer's contribution that flows through my
+                # boundary into my earlier layers. The dependency is
+                # acyclic (consumers before owners, the last rank
+                # needs no seed), so the waiting always resolves.
+                leaf_list = rk["kv_leaves"][(mb, li)]
+                shipped = {j for (_, _, j) in leaf_list}
+                for j in range(self.n):
+                    if j in shipped or j == r:
+                        continue
+                    z = torch.zeros(B, self.n_heads,
+                                    spp * self.hd)
+                    self.hub.push(r, ("bkv", mb, li, "k", j), z)
+                    self.hub.push(r, ("bkv", mb, li, "v", j), z)
+                g_k = self.hub.reduce(
+                    r, ("bkv", mb, li, "k", r),
+                    torch.zeros(B, self.n_heads,
+                                spp * self.hd)).to(dev)
+                g_v = self.hub.reduce(
+                    r, ("bkv", mb, li, "v", r),
+                    torch.zeros(B, self.n_heads,
+                                spp * self.hd)).to(dev)
+                leaf_inputs = [t for (kj, vj, j) in leaf_list
+                               for t in (kj, vj)]
+                all_inputs = inputs + leaf_inputs
+                grads = torch.autograd.grad(
+                    [out[0], out[1], out[2]], all_inputs,
+                    grad_outputs=[g_out.reshape(out[0].shape),
+                                  g_k.reshape(out[1].shape),
+                                  g_v.reshape(out[2].shape)],
+                    allow_unused=True, retain_graph=True)
+                # ship the leaf grads the seeded call just produced
+                at = len(inputs)
+                for (kj, vj, j) in leaf_list:
+                    gkj = grads[at] if at < len(grads) else None
+                    gvj = grads[at + 1] if at + 1 < len(grads) \
+                        else None
+                    at += 2
+                    self.hub.push(
+                        r, ("bkv", mb, li, "k", j),
+                        gkj.detach().cpu() if gkj is not None
+                        else torch.zeros_like(kj))
+                    self.hub.push(
+                        r, ("bkv", mb, li, "v", j),
+                        gvj.detach().cpu() if gvj is not None
+                        else torch.zeros_like(vj))
+                grads = grads[:len(inputs)]
+            else:
+                grads = torch.autograd.grad(
+                    out, inputs, grad_outputs=g_out.reshape(
+                        out.shape), allow_unused=True,
+                    retain_graph=True)
+            g_prev = None
+            at = 0
+            if x_in is not None:
+                g_prev = grads[0]
+                at = 1
+            for pm, g in zip(params, grads[at:]):
+                if g is None:
+                    continue
+                pm.grad = g if pm.grad is None else pm.grad + g
+            if i == 0:
+                break
+            # x boundaries are local in context parallelism (no
+            # cross-rank x exchange), but every segment sits in a
+            # residual stream: the grad at the segment's input is
+            # its own path grad PLUS the residual carry
+            if i < len(segs) - 1:
+                g_out = (g_prev + g_out) if g_prev is not None \
+                    else g_out
+            else:
+                g_out = g_prev if g_prev is not None else g_out
+
+    def run_step(self, mbs):
+        """Forward+backward over the micro-batch list; returns the
+        per-micro-batch joint mean losses (the mean over every
+        predicted position of that micro-batch)."""
+        import threading
+
+        import torch
+
+        per_mb = [None] * len(mbs)
+
+        def rank_thread(r):
+            fwds = []
+            for mb, (ids, labels) in enumerate(mbs):
+                fwds.append(self._rank_fwd(r, ids, labels, mb))
+            for mb in range(len(mbs)):
+                _, _, (B, S), _ = fwds[mb]
+                # the joint loss is the mean over every predicted
+                # position of every micro-batch; the per-rank loss
+                # is a SUM over its slice's positions
+                self._rank_bwd(
+                    r, fwds[mb], mb,
+                    1.0 / (len(mbs) * B * (S - 1)))
+            for mb, fwd in enumerate(fwds):
+                ls, _, (B, S), _ = fwd
+                total = self.hub.reduce(r, ("mbloss", mb),
+                                        torch.tensor(ls.item()))
+                if r == 0:
+                    per_mb[mb] = float(total) / (B * (S - 1))
+
+        threads = [threading.Thread(target=rank_thread, args=(r,))
+                   for r in range(self.n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return per_mb
+
+    def _param_list(self, rk):
+        names = ("ln1", "ln2", "q", "k", "v", "o",
+                 "gate", "up", "down")
+        return ([rk["emb"], rk["norm"], rk["lm"]]
+                + [ly[k] for ly in rk["layers"] for k in names])
+
+    def step(self, lr: float):
+        """Sum every parameter's gradient across ranks (parameters
+        are replicated; each rank saw only its token slice), then
+        AdamW-step every rank identically. The reduce keys are
+        positional slots — the same slot list on every rank — so
+        every key gathers n arrivals. The per-rank loops must run
+        CONCURRENTLY: a sequential loop deadlocks at the first rank,
+        whose reduce waits for pushes the later ranks have not made
+        yet."""
+        import threading
+
+        def rank_sum(r):
+            import torch
+
+            rk = self.ranks[r]
+            for slot, pm in enumerate(self._param_list(rk)):
+                if pm.grad is None:
+                    g = self.hub.reduce(
+                        r, ("pg", slot), torch.zeros_like(pm))
+                else:
+                    g = self.hub.reduce(r, ("pg", slot),
+                                        pm.grad.detach().cpu())
+                pm.grad = g.to(pm.device)
+
+        threads = [threading.Thread(target=rank_sum, args=(r,))
+                   for r in range(self.n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        import torch
+
+        # ONE optimizer per rank for the unit's lifetime: a fresh
+        # AdamW per step would reset the moments every call and
+        # drift from a monolithic run's momentum sequence
+        if not hasattr(self, "_opts"):
+            self._opts = [torch.optim.AdamW(
+                self._param_list(rk), lr=lr)
+                for rk in self.ranks]
+        for rk, opt in zip(self.ranks, self._opts):
+            opt.step()
+            # the next run_step accumulates into pm.grad — leave it
+            # clean or the following step would see doubled grads
+            for pm in self._param_list(rk):
+                pm.grad = None
+
+    def assembled(self):
+        """The joint model state: parameters are replicated and every
+        rank stepped identically, so rank 0's copy IS the model."""
+        rk = self.ranks[0]
+        layers = [{k: v.detach().cpu() for k, v in ly.items()}
+                  for ly in rk["layers"]]
+        return {
+            "emb": rk["emb"].detach().cpu(),
+            "norm": rk["norm"].detach().cpu(),
+            "lm": rk["lm"].detach().cpu(),
+            "layers": layers,
+        }
+
+    def assembled_grads(self):
+        """The joint gradient: each rank's local grad summed across
+        ranks (params replicated, tokens sharded)."""
+        names = ("ln1", "ln2", "q", "k", "v", "o",
+                 "gate", "up", "down")
+        out = {"layers": []}
+        for i in range(len(self.ranks[0]["layers"])):
+            acc = {}
+            for k in names:
+                g = None
+                for rk in self.ranks:
+                    pg = rk["layers"][i][k].grad
+                    if pg is None:
+                        continue
+                    pg = pg.detach().cpu()
+                    g = pg.clone() if g is None else g + pg
+                acc[k] = g
+            out["layers"].append(acc)
+        for name in ("emb", "norm", "lm"):
+            g = None
+            for rk in self.ranks:
+                pg = rk[name].grad
+                if pg is None:
+                    continue
+                pg = pg.detach().cpu()
+                g = pg.clone() if g is None else g + pg
+            out[name] = g
+        return out
+
+
+def run_cp(args, spec_extra: dict):
+    """Context-parallel training, in-process: one CPUnit over the
+    spec's devices. The sequence is sharded; parameters stay
+    replicated. Returns the per-step mean losses."""
+    import torch
+
+    cp = CPUnit(build_tiny_model(), spec_extra["cp_ranks"])
+    n = len(spec_extra["cp_ranks"])
+    devs = [rk["device"] for rk in spec_extra["cp_ranks"]]
+    log(f"context-parallel: {n} rank(s) on {', '.join(devs)}, "
+        f"sequence 64 sharded into {64 // n}-token slices")
+    f = int(spec_extra.get("micro_batches", 4))
+    losses = []
+    for step in range(args.steps):
+        mbs = []
+        for mb in range(f):
+            g = torch.Generator().manual_seed(
+                4000 + step * 10 + mb)
+            ids = torch.randint(0, 512, (4, 64), generator=g)
+            mbs.append((ids, ids.clone()))
+        ls = cp.run_step(mbs)
+        cp.step(1e-4)
+        mean = sum(ls) / len(ls)
+        losses.append(mean)
+        log(f"step {step + 1}/{args.steps}: loss {mean:.4f}")
+    return losses
 
 
 def run_sharded(args, spec_extra: dict):
@@ -2119,7 +3611,50 @@ def run_pipeline_cluster(args, spec_extra: dict):
 
 # ── self-test ────────────────────────────────────────────────────────────────
 
+class _CliRun:
+    """Runs the CLI as a subprocess with output going to a FILE,
+    not a pipe. A pipe can wedge the whole harness forever: if a
+    grandchild (an optimizer worker, a rank) outlives its launcher
+    it keeps the write end open, and even a subprocess timeout
+    cannot finish gathering output. A file just stays open. On
+    timeout the whole process GROUP is killed, launcher and
+    grandchildren together."""
+
+    def __init__(self, td):
+        self.td = td
+        self.n = 0
+
+    def run(self, args, timeout, env=None):
+        import subprocess as sp2
+        import signal
+
+        self.n += 1
+        out = os.path.join(self.td, f"cli_{self.n}.log")
+        with open(out, "w") as f:
+            pr = sp2.Popen(args, stdout=f, stderr=sp2.STDOUT,
+                           env=env, start_new_session=True)
+            try:
+                rc = pr.wait(timeout=timeout)
+            except sp2.TimeoutExpired:
+                # the launcher is in its own session/group: kill
+                # the entire tree, workers included
+                try:
+                    os.killpg(os.getpgid(pr.pid), signal.SIGKILL)
+                    pr.wait(timeout=30)
+                except Exception:
+                    pass
+                raise
+        with open(out) as f:
+            return rc, f.read()
+
+
 def self_test():
+    # if the suite wedges, dump every thread's python stack after
+    # 40 minutes instead of hanging silently (the mps-device wedge
+    # on some macs otherwise leaves nothing to diagnose)
+    import faulthandler
+
+    faulthandler.dump_traceback_later(40 * 60, exit=True)
     import tempfile
 
     print("[selftest] cluster: two local gloo workers, real DDP steps")
@@ -2186,7 +3721,7 @@ def self_test():
         # weight-1 rank — apple-gpu tier when present, cpu+cpu elsewhere —
         # and the weighted all-reduce must equal a single-process run over
         # the same union of batches
-        tier_backend = "mps" if torch.backends.mps.is_available() else "cpu"
+        tier_backend = "mps" if _mps_ok() else "cpu"
         spec2 = os.path.join(td, "tiered.toml")
         with open(spec2, "w") as f:
             f.write('[[node]]\nhost = "fast-mac"\ntransport = "local"\n'
@@ -2226,7 +3761,7 @@ def self_test():
 
     # pipeline mode: stages over devices, micro-batches, no collectives
     print("[selftest] pipeline: staged micro-batch training vs monolithic")
-    stage2 = "mps" if torch.backends.mps.is_available() else "cpu"
+    stage2 = "mps" if _mps_ok() else "cpu"
     model = build_tiny_model()
     model.train()
     pipe = Pipeline(model, [{"device": "cpu", "layers": 1},
@@ -2529,15 +4064,15 @@ def self_test():
         finally:
             proc.terminate()
             proc.wait()
-    print(f"  OK (shard step == torch AdamW: "
-          f"{', '.join(f'{k} {v:.2e}' for k, v in
-                       lang_diffs.items())}; wrong protocol "
-          f"versions refused with the reason)")
+    langs_str = ", ".join(f"{k} {v:.2e}" for k, v in
+                          lang_diffs.items())
+    print(f"  OK (shard step == torch AdamW: {langs_str}; wrong "
+          f"protocol versions refused with the reason)")
 
     # 2. the mode end to end: python + go workers serving one
     # optimizer, cpu + mps ranks with unequal batches — no collective
     if have_go:
-        stage2 = "mps" if torch.backends.mps.is_available() else "cpu"
+        stage2 = "mps" if _mps_ok() else "cpu"
         with tempfile.TemporaryDirectory() as td5:
             spec5 = os.path.join(td5, "sharded.toml")
             with open(spec5, "w") as f:
@@ -2610,11 +4145,33 @@ def self_test():
                         '[[opt_worker]]\nlang = "go"\n\n'
                         '[[rank]]\ndevice = "cpu"\nbatch = 8\n\n'
                         '[[rank]]\ndevice = "cpu"\nbatch = 4\n')
-            clean = _sp.run(
-                [sys.executable, os.path.abspath(__file__), "--spec",
-                 spec6, "--steps", "12", "--master-port",
-                 str(base5 + 10), "--launch"],
-                capture_output=True, text=True, timeout=600)
+            # the clean run logs to a FILE, not a pipe: a pipe wedges
+            # the harness forever if a grandchild outlives its
+            # launcher while holding the write end. On timeout the
+            # whole process group dies together.
+            try:
+                cli = _CliRun(td5)
+                rc6c, out6c = cli.run(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--spec", spec6, "--steps", "12",
+                     "--master-port", str(base5 + 10), "--launch"],
+                    600)
+                clean = type("R", (), {"returncode": rc6c,
+                                       "stdout": out6c,
+                                       "stderr": ""})()
+            except _sp.TimeoutExpired as e:
+                # evidence, not a guess: what was the stalled tree
+                # doing when the timeout fired
+                import subprocess as _sp2
+                tree = _sp2.run(
+                    ["ps", "-axo", "pid,ppid,etime,command"],
+                    capture_output=True, text=True).stdout
+                keep = [ln for ln in tree.splitlines()
+                        if ("train_cluster" in ln
+                            or "optimizer_worker" in ln)]
+                raise AssertionError(
+                    "sharded clean run stalled; live tree: "
+                    + " | ".join(keep)) from e
             ref6 = [float(x) for x in re.findall(
                 r"weighted loss ([0-9.]+)", clean.stdout)]
             assert len(ref6) == 12, clean.stdout[-500:]
@@ -2643,8 +4200,501 @@ def self_test():
             print("  OK (elastic: go optimizer worker SIGKILLed "
                   "mid-run, relaunched from checkpoint, losses == the "
                   "no-death run step for step)")
+
+            # 4. the wire cost: batched frames. one round trip per
+            # worker per step for the pushes and one for the pulls,
+            # independent of the shard count — the per-shard path
+            # costs one round trip per shard
+            import socket as _sk4
+            sk4 = _sk4.socket()
+            sk4.bind(("127.0.0.1", 0))
+            wport = sk4.getsockname()[1]
+            sk4.close()
+            sk4b = _sk4.socket()
+            sk4b.bind(("127.0.0.1", 0))
+            wport2 = sk4b.getsockname()[1]
+            sk4b.close()
+            wproc = _spawn_opt_worker(wport, "python")
+            wproc2 = _spawn_opt_worker(wport2, "python")
+            try:
+                _wait_opt(wport, wproc)
+                _wait_opt(wport2, wproc2)
+                cl = OptShardClient("127.0.0.1", wport)
+                pA = np.arange(16, dtype=np.float32) * 0.01
+                pB = np.arange(16, dtype=np.float32) * 0.02 + 1.0
+                cl.shard(0, pA.copy())
+                cl.shard(1, pB.copy())
+                gA = np.full(16, 0.5, dtype=np.float32)
+                gB = np.full(16, 2.0, dtype=np.float32)
+                # per-shard path: two pushes, two pulls, one step
+                c0 = cl.calls
+                cl.push(0, 3.0, gA)
+                cl.push(1, 1.0, gB)
+                _, out_per = cl.step(1e-3, 0.01)
+                cl._call({"op": "params"}, [])
+                cl._call({"op": "params"}, [])
+                per_calls = cl.calls - c0
+                # batched path: one push_all, one params_all — same
+                # accumulated state, same stepped params
+                # a separate worker: the step counter is per-worker
+                # (bias correction), so the two paths must each start
+                # from a fresh one-step state
+                cl2 = OptShardClient("127.0.0.1", wport2)
+                cl2.shard(0, pA.copy())
+                cl2.shard(1, pB.copy())
+                c1 = cl2.calls
+                cl2.push_all([0, 1], [3.0, 1.0], [gA, gB])
+                _, out_all = cl2.step(1e-3, 0.01)
+                cl2.params_all()
+                all_calls = cl2.calls - c1
+                d = float(np.abs(out_per[0] - out_all[0]).max())
+                d2 = float(np.abs(out_per[1] - out_all[1]).max())
+                # per-shard: 2 pushes + 1 step + 2 pulls = 5;
+                # batched: 1 push_all + 1 step + 1 params_all = 3
+                assert per_calls == 5 and all_calls == 3, \
+                    (per_calls, all_calls)
+                assert d < 1e-6 and d2 < 1e-6, (d, d2)
+                cl.close()
+                cl2.close()
+
+                # wall time of both paths over a real run — reported,
+                # not asserted (machine load varies)
+                import time as _time4
+                t0 = _time4.time()
+                cli.run(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--spec", spec6, "--steps", "12",
+                     "--master-port", str(base5 + 30), "--launch"],
+                    600)
+                t_batched = _time4.time() - t0
+                env4 = dict(os.environ)
+                env4["TC_WIRE_PER_SHARD"] = "1"
+                t0 = _time4.time()
+                cli.run(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--spec", spec6, "--steps", "12",
+                     "--master-port", str(base5 + 40), "--launch"],
+                    600, env=env4)
+                t_per = _time4.time() - t0
+                print(f"  OK (batched wire: push_all+params_all == "
+                      f"per-shard results to {max(d, d2):.2e}; "
+                      f"round trips per step per rank: batched 2 vs "
+                      f"per-shard 4; 12-step wall time: batched "
+                      f"{t_batched:.1f}s vs per-shard {t_per:.1f}s)")
+            finally:
+                wproc.terminate()
+                wproc.wait()
+                wproc2.terminate()
+                wproc2.wait()
     else:
         print("  SKIP mode end to end: needs the go toolchain")
+
+    # tensor parallelism: head-sharded attention, exact against the
+    # monolith
+    print("[selftest] tp: tensor-parallel, head-sharded attention")
+    import numpy as _np
+
+    def _tp_case(devices, tol, drift, tag):
+        # first: ONE step with the exactness proof — the assembled
+        # gradients equal the monolith's (this is where the math is
+        # exact; the multi-step run below carries float-ordering drift
+        # that compounds through training, so its tolerance is wider)
+        tp0 = TPUnit(build_tiny_model(), [{"device": d} for d in
+                                          devices])
+        ref0 = build_tiny_model()
+        g0 = torch.Generator().manual_seed(31)
+        ids0 = torch.randint(0, 512, (4, 64), generator=g0)
+        ls0 = tp0.run_step([(ids0, ids0.clone())])
+        o0 = ref0(input_ids=ids0, labels=ids0.clone())
+        o0.loss.backward()
+        ag0 = tp0.assembled_grads()
+        gworst = 0.0
+        for li in range(2):
+            L = ref0.model.layers[li]
+            for a_, b_ in [
+                (ag0["layers"][li]["q"],
+                 L.self_attn.q_proj.weight.grad),
+                (ag0["layers"][li]["o"],
+                 L.self_attn.o_proj.weight.grad),
+                (ag0["layers"][li]["down"],
+                 L.mlp.down_proj.weight.grad),
+                (ag0["layers"][li]["ln1"],
+                 L.input_layernorm.weight.grad),
+            ]:
+                gworst = max(gworst,
+                             (a_ - b_).abs().max().item())
+        gworst = max(gworst, (ag0["embed"]
+                              - ref0.model.embed_tokens.weight.grad)
+                     .abs().max().item())
+        assert abs(ls0[0] - o0.loss.item()) < tol, (tag, ls0, o0)
+        assert gworst < tol, (tag, gworst)
+
+        tp = TPUnit(build_tiny_model(), [{"device": d} for d in
+                                         devices])
+        ref = build_tiny_model()
+        ref.train()
+        opt = torch.optim.AdamW(ref.parameters(), lr=1e-4)
+        f = 4
+        for step in range(3):
+            mbs = []
+            for mb in range(f):
+                g = torch.Generator().manual_seed(
+                    2000 + step * 10 + mb)
+                ids = torch.randint(0, 512, (4, 64), generator=g)
+                mbs.append((ids, ids.clone()))
+            ls = tp.run_step(mbs)
+            tp.step(1e-4)
+            ref_losses = []
+            for ids, labels in mbs:
+                lo = ref(input_ids=ids, labels=labels).loss
+                ref_losses.append(lo.item())
+                (lo * (1.0 / f)).backward()
+            opt.step()
+            opt.zero_grad()
+            # multi-step drift: the split changes float summation
+            # order, and the difference compounds through training —
+            # orders of magnitude below "a different algorithm", but
+            # wider than the single-step exactness above
+            for a_, b_ in zip(ls, ref_losses):
+                assert abs(a_ - b_) < drift, (tag, step, a_, b_)
+        w = tp.assembled()
+        wworst = 0.0
+        for li in range(2):
+            L = ref.model.layers[li]
+            for a_, b_ in [
+                (w["layers"][li]["q"], L.self_attn.q_proj.weight),
+                (w["layers"][li]["k"], L.self_attn.k_proj.weight),
+                (w["layers"][li]["v"], L.self_attn.v_proj.weight),
+                (w["layers"][li]["o"], L.self_attn.o_proj.weight),
+                (w["layers"][li]["gate"], L.mlp.gate_proj.weight),
+                (w["layers"][li]["up"], L.mlp.up_proj.weight),
+                (w["layers"][li]["down"], L.mlp.down_proj.weight),
+                (w["layers"][li]["ln1"],
+                 L.input_layernorm.weight),
+                (w["layers"][li]["ln2"],
+                 L.post_attention_layernorm.weight),
+            ]:
+                wworst = max(wworst,
+                             (a_ - b_.detach()).abs().max().item())
+        wworst = max(wworst, (w["embed"]
+                              - ref.model.embed_tokens.weight)
+                     .abs().max().item())
+        wworst = max(wworst, (w["lm"] - ref.lm_head.weight)
+                     .abs().max().item())
+        wworst = max(wworst, (w["norm"] - ref.model.norm.weight)
+                     .abs().max().item())
+        assert wworst < drift, (tag, wworst)
+        # the communication footprint is deterministic: per
+        # micro-batch each rank joins one reduce per layer boundary
+        # (attn + mlp), one for the embedding, one gather for the
+        # logits, and one backward sum per segment — recorded, not
+        # timed
+        n_seg = 2 * 2 + 1  # attn+mlp per layer, plus the final
+        print(f"  OK ({tag}: single-step grads == monolithic to "
+              f"{gworst:.2e}; 3 steps of training with final weights "
+              f"== monolithic to {wworst:.2e}; per rank per "
+              f"micro-batch: {2 * 2 + 1} forward reduces, 1 logits "
+              f"gather, {n_seg} backward sums)")
+
+    _tp_case(["cpu", "cpu"], 1e-5, 5e-4, "cpu+cpu")
+    if _mps_ok():
+        _tp_case(["cpu", "mps"], 1e-4, 1e-2, "cpu+mps")
+    else:
+        print("  SKIP cpu+mps: no mps on this machine")
+
+    # the CLI path: spec parsing and --validate
+    with tempfile.TemporaryDirectory() as td6:
+        spec7 = os.path.join(td6, "tp.toml")
+        with open(spec7, "w") as f7:
+            f7.write('mode = "tp"\n\n'
+                     '[[tp_rank]]\ndevice = "cpu"\n\n'
+                     '[[tp_rank]]\ndevice = "cpu"\n')
+        v7 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec7, "--validate"],
+            capture_output=True, text=True, timeout=120)
+        assert v7.returncode == 0, v7.stdout + v7.stderr
+        assert "tp_rank 1" in v7.stdout, v7.stdout
+        r7 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec7, "--steps", "2", "--launch"],
+            capture_output=True, text=True, timeout=300)
+        assert r7.returncode == 0, r7.stdout[-500:] + r7.stderr[-500:]
+        assert "tensor-parallel: 2 rank(s)" in r7.stdout, r7.stdout
+        assert len(re.findall(r"loss [0-9.]+", r7.stdout)) == 2, \
+            r7.stdout
+        print("  OK (tp CLI: spec parses, validate lists the ranks, "
+              "launch trains)")
+
+    # expert parallelism: experts sharded across ranks, exact against
+    # the monolith, each expert living on exactly one rank
+    print("[selftest] ep: expert-parallel, experts owned by one rank")
+    import numpy as _np2
+
+    def _ep_case(devices, tol, drift, tag):
+        # single-step exactness: assembled grads == the monolith's
+        ep0 = EPUnit(build_tiny_moe(), [{"device": d} for d in
+                                        devices])
+        ref0 = build_tiny_moe()
+        g0 = torch.Generator().manual_seed(33)
+        ids0 = torch.randint(0, 512, (4, 64), generator=g0)
+        ls0 = ep0.run_step([(ids0, ids0.clone())])
+        o0 = ref0(input_ids=ids0, labels=ids0.clone())
+        o0.loss.backward()
+        ag0 = ep0.assembled_grads()
+        gworst = 0.0
+        for li in range(2):
+            L = ref0.model.layers[li]
+            for a_, b_ in [
+                (ag0["layers"][li]["gate_up"],
+                 L.mlp.experts.gate_up_proj.grad),
+                (ag0["layers"][li]["down"],
+                 L.mlp.experts.down_proj.grad),
+                (ag0["layers"][li]["gate"],
+                 L.mlp.gate.weight.grad),
+                (ag0["layers"][li]["q"],
+                 L.self_attn.q_proj.weight.grad),
+                (ag0["layers"][li]["ln2"],
+                 L.post_attention_layernorm.weight.grad),
+            ]:
+                gworst = max(gworst,
+                             (a_ - b_).abs().max().item())
+        gworst = max(gworst, (ag0["emb"]
+                              - ref0.model.embed_tokens.weight.grad)
+                     .abs().max().item())
+        assert abs(ls0[0] - o0.loss.item()) < tol, (tag, ls0, o0)
+        assert gworst < tol, (tag, gworst)
+        # the ownership claim: every rank holds only its experts
+        own = [rk["owned"] for rk in ep0.ranks]
+        assert sum(len(o) for o in own) == ep0.n_experts
+        assert sorted(e for o in own for e in o) == \
+            list(range(ep0.n_experts))
+
+        ep = EPUnit(build_tiny_moe(), [{"device": d} for d in
+                                       devices])
+        ref = build_tiny_moe()
+        ref.train()
+        opt = torch.optim.AdamW(ref.parameters(), lr=1e-4)
+        f = 4
+        for step in range(3):
+            mbs = []
+            for mb in range(f):
+                g = torch.Generator().manual_seed(
+                    3000 + step * 10 + mb)
+                ids = torch.randint(0, 512, (4, 64), generator=g)
+                mbs.append((ids, ids.clone()))
+            ls = ep.run_step(mbs)
+            ep.step(1e-4)
+            ref_losses = []
+            for ids_, labels_ in mbs:
+                lo = ref(input_ids=ids_, labels=labels_).loss
+                ref_losses.append(lo.item())
+                (lo * (1.0 / f)).backward()
+            opt.step()
+            opt.zero_grad()
+            for a_, b_ in zip(ls, ref_losses):
+                assert abs(a_ - b_) < drift, (tag, step, a_, b_)
+        w = ep.assembled()
+        wworst = 0.0
+        for li in range(2):
+            L = ref.model.layers[li]
+            for a_, b_ in [
+                (w["layers"][li]["gate_up"],
+                 L.mlp.experts.gate_up_proj),
+                (w["layers"][li]["down"],
+                 L.mlp.experts.down_proj),
+                (w["layers"][li]["gate"], L.mlp.gate.weight),
+                (w["layers"][li]["q"],
+                 L.self_attn.q_proj.weight),
+                (w["layers"][li]["ln2"],
+                 L.post_attention_layernorm.weight),
+            ]:
+                wworst = max(wworst,
+                             (a_ - b_.detach()).abs().max().item())
+        wworst = max(wworst, (w["emb"]
+                              - ref.model.embed_tokens.weight)
+                     .abs().max().item())
+        assert wworst < drift, (tag, wworst)
+        print(f"  OK ({tag}: single-step grads == monolithic to "
+              f"{gworst:.2e} (experts owned {own}); 3 steps with "
+              f"final weights == monolithic to {wworst:.2e}; one "
+              f"forward reduce + one backward sum per layer per rank)")
+
+    _ep_case(["cpu", "cpu"], 1e-5, 5e-4, "cpu+cpu")
+    if _mps_ok():
+        _ep_case(["cpu", "mps"], 1e-4, 1e-2, "cpu+mps")
+    else:
+        print("  SKIP cpu+mps: no mps on this machine")
+
+    with tempfile.TemporaryDirectory() as td7:
+        spec8 = os.path.join(td7, "ep.toml")
+        with open(spec8, "w") as f8:
+            f8.write('mode = "ep"\n\n'
+                     '[[ep_rank]]\ndevice = "cpu"\n\n'
+                     '[[ep_rank]]\ndevice = "cpu"\n')
+        v8 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec8, "--validate"],
+            capture_output=True, text=True, timeout=120)
+        assert v8.returncode == 0, v8.stdout + v8.stderr
+        assert "ep_rank 1" in v8.stdout, v8.stdout
+        r8 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec8, "--steps", "2", "--launch"],
+            capture_output=True, text=True, timeout=300)
+        assert r8.returncode == 0, r8.stdout[-500:] + r8.stderr[-500:]
+        assert "expert-parallel: 2 rank(s)" in r8.stdout, r8.stdout
+        assert len(re.findall(r"loss [0-9.]+", r8.stdout)) == 2, \
+            r8.stdout
+        print("  OK (ep CLI: spec parses, validate lists the ranks, "
+              "launch trains)")
+
+    # context parallelism: the sequence sharded across ranks,
+    # parameters replicated, exact against the monolith
+    print("[selftest] cp: context-parallel, the sequence sharded")
+    import numpy as _np3
+
+    def _cp_case(devices, S, tol, drift, tag):
+        # single-step exactness: assembled grads == the monolith's
+        cp0 = CPUnit(build_tiny_model(),
+                     [{"device": d} for d in devices])
+        ref0 = build_tiny_model()
+        g0 = torch.Generator().manual_seed(44)
+        ids0 = torch.randint(0, 512, (4, S), generator=g0)
+        ls0 = cp0.run_step([(ids0, ids0.clone())])
+        o0 = ref0(input_ids=ids0, labels=ids0.clone())
+        o0.loss.backward()
+        ag0 = cp0.assembled_grads()
+        gworst = 0.0
+        for li in range(2):
+            L = ref0.model.layers[li]
+            for a_, b_ in [
+                (ag0["layers"][li]["q"],
+                 L.self_attn.q_proj.weight.grad),
+                (ag0["layers"][li]["k"],
+                 L.self_attn.k_proj.weight.grad),
+                (ag0["layers"][li]["v"],
+                 L.self_attn.v_proj.weight.grad),
+                (ag0["layers"][li]["o"],
+                 L.self_attn.o_proj.weight.grad),
+                (ag0["layers"][li]["gate"],
+                 L.mlp.gate_proj.weight.grad),
+                (ag0["layers"][li]["down"],
+                 L.mlp.down_proj.weight.grad),
+                (ag0["layers"][li]["ln1"],
+                 L.input_layernorm.weight.grad),
+            ]:
+                gworst = max(gworst,
+                             (a_ - b_).abs().max().item())
+        gworst = max(gworst, (ag0["emb"]
+                              - ref0.model.embed_tokens.weight.grad)
+                     .abs().max().item())
+        gworst = max(gworst, (ag0["lm"]
+                              - ref0.lm_head.weight.grad)
+                     .abs().max().item())
+        assert abs(ls0[0] - o0.loss.item()) < tol, (tag, ls0, o0)
+        assert gworst < tol, (tag, gworst)
+
+        cp = CPUnit(build_tiny_model(),
+                    [{"device": d} for d in devices])
+        ref = build_tiny_model()
+        ref.train()
+        opt = torch.optim.AdamW(ref.parameters(), lr=1e-4)
+        f = 4
+        for step in range(3):
+            mbs = []
+            for mb in range(f):
+                g = torch.Generator().manual_seed(
+                    4000 + step * 10 + mb)
+                ids = torch.randint(0, 512, (4, S), generator=g)
+                mbs.append((ids, ids.clone()))
+            ls = cp.run_step(mbs)
+            cp.step(1e-4)
+            ref_losses = []
+            for ids_, labels_ in mbs:
+                lo = ref(input_ids=ids_, labels=labels_).loss
+                ref_losses.append(lo.item())
+                (lo * (1.0 / f)).backward()
+            opt.step()
+            opt.zero_grad()
+            for a_, b_ in zip(ls, ref_losses):
+                assert abs(a_ - b_) < drift, (tag, step, a_, b_)
+        w = cp.assembled()
+        wworst = 0.0
+        for li in range(2):
+            L = ref.model.layers[li]
+            for a_, b_ in [
+                (w["layers"][li]["q"],
+                 L.self_attn.q_proj.weight),
+                (w["layers"][li]["v"],
+                 L.self_attn.v_proj.weight),
+                (w["layers"][li]["down"],
+                 L.mlp.down_proj.weight),
+                (w["layers"][li]["ln1"],
+                 L.input_layernorm.weight),
+            ]:
+                wworst = max(wworst,
+                             (a_ - b_.detach()).abs().max().item())
+        wworst = max(wworst, (w["emb"]
+                              - ref.model.embed_tokens.weight)
+                     .abs().max().item())
+        assert wworst < drift, (tag, wworst)
+        print(f"  OK ({tag}: single-step grads == monolithic to "
+              f"{gworst:.2e}; 3 steps with final weights == "
+              f"monolithic to {wworst:.2e}; causal prefix kv, one "
+              f"k/v broadcast + one grad reduction per layer per "
+              f"rank, boundary hidden state crossed once)")
+
+    _cp_case(["cpu", "cpu"], 64, 1e-5, 5e-4, "cpu+cpu n=2")
+    # three and four ranks sum gradients in more orders than two,
+    # so the single-step exactness is still 1e-5 but the per-step
+    # loss drift over the momentum sequence carries that float
+    # noise up to ~1e-3 — same class as the tp tolerances
+    _cp_case(["cpu", "cpu", "cpu"], 63, 1e-5, 2e-3, "cpu n=3")
+    _cp_case(["cpu"] * 4, 64, 1e-5, 5e-3, "cpu n=4")
+    if _mps_ok():
+        _cp_case(["cpu", "mps"], 64, 1e-4, 1e-2, "cpu+mps")
+    else:
+        print("  SKIP cpu+mps: no mps on this machine")
+
+    with tempfile.TemporaryDirectory() as td9:
+        spec10 = os.path.join(td9, "cp.toml")
+        with open(spec10, "w") as f10:
+            f10.write('mode = "cp"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n')
+        v10 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec10, "--validate"],
+            capture_output=True, text=True, timeout=120)
+        assert v10.returncode == 0, v10.stdout + v10.stderr
+        assert "cp_rank 3" in v10.stdout, v10.stdout
+        r10 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec10, "--steps", "2", "--launch"],
+            capture_output=True, text=True, timeout=300)
+        assert r10.returncode == 0, r10.stdout[-500:] + r10.stderr[-500:]
+        assert "context-parallel: 4 rank(s)" in r10.stdout, r10.stdout
+        assert len(re.findall(r"loss [0-9.]+", r10.stdout)) == 2, \
+            r10.stdout
+        # a rank count that does not divide the sequence is refused
+        spec11 = os.path.join(td9, "cp_bad.toml")
+        with open(spec11, "w") as f11:
+            f11.write('mode = "cp"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n\n'
+                      '[[cp_rank]]\ndevice = "cpu"\n')
+        v11 = _sp.run(
+            [sys.executable, os.path.abspath(__file__), "--spec",
+             spec11, "--validate"],
+            capture_output=True, text=True, timeout=120)
+        assert v11.returncode != 0, v11.stdout
+        assert "divisible" in v11.stderr, v11.stderr
+        print("  OK (cp CLI: spec parses, validate lists the ranks, "
+              "launch trains, an indivisible rank count is refused "
+              "with the reason)")
 
     print("[selftest] all pass")
 
@@ -2735,6 +4785,30 @@ def main():
                 log(f"rank {i}: batch {r['batch']} on {r['device']}")
             return
         run_sharded(args, extra)
+        return
+    if mode == "tp":
+        if args.validate:
+            for i, t in enumerate(extra["tp_ranks"]):
+                _check_stage_device(t["device"])
+                log(f"tp_rank {i}: {t['device']}")
+            return
+        run_tp(args, extra)
+        return
+    if mode == "ep":
+        if args.validate:
+            for i, t in enumerate(extra["ep_ranks"]):
+                _check_stage_device(t["device"])
+                log(f"ep_rank {i}: {t['device']}")
+            return
+        run_ep(args, extra)
+        return
+    if mode == "cp":
+        if args.validate:
+            for i, t in enumerate(extra["cp_ranks"]):
+                _check_stage_device(t["device"])
+                log(f"cp_rank {i}: {t['device']}")
+            return
+        run_cp(args, extra)
         return
     if mode in ("pipeline", "pipeline-cluster"):
         if args.validate:

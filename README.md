@@ -74,6 +74,105 @@ sharded spec:
     device = "mps"
     batch = 4
 
+tp mode (mode = "tp"): tensor parallelism, megatron-style. each rank
+owns whole attention HEADS — rope and attention are per-head, so the
+attention itself needs no communication once the heads are sharded —
+an intermediate slice of the MLP, and disjoint vocabulary rows of the
+embedding and lm_head. layer norms stay replicated and their
+gradients are summed across ranks. every exchange is a forward
+reduction; a shared boundary tensor feeds every rank's slice, so the
+backward sums the boundary gradients across ranks too — one exchange
+per boundary in each direction, and no optimizer communication at all
+(the parameter slices are disjoint). the selftest proves the
+assembled gradients equal the monolith's to 1e-8, and three steps of
+training (cpu+cpu and cpu+mps) keep the final weights equal up to
+float-ordering drift.
+
+tp spec:
+
+    mode = "tp"
+
+    [[tp_rank]]
+    device = "cpu"
+
+    [[tp_rank]]
+    device = "mps"
+
+ep mode (mode = "ep"): expert parallelism on a real (tiny) mixtral.
+experts are sharded contiguously across ranks — each expert's
+parameters exist on exactly ONE rank, which is the claim the selftest
+proves directly (ownership is asserted, and the assembled expert
+gradients equal the monolith's). attention, norms, the routing gate,
+the embedding and the lm_head are replicated: their gradients come
+out of the backward walk already complete, because the boundary
+grads fed into every rank are the full grads. only the gate and the
+second layernorm sit inside the routed path and need cross-rank
+gradient sums. communication is the minimum the topology allows: one
+forward reduction per layer (the partial mixture output) and one
+backward sum. the router is deterministic (jitter forced to zero) —
+top-2, softmax renormalized exactly as transformers does it.
+
+ep spec:
+
+    mode = "ep"
+
+    [[ep_rank]]
+    device = "cpu"
+
+    [[ep_rank]]
+    device = "mps"
+
+wire batching: the optimizer protocol gained push_all and params_all
+— one round trip per worker per step for the gradients and one for
+the updated parameters, independent of how many shards that worker
+owns. the per-shard ops remain (TC_WIRE_PER_SHARD=1 forces them for
+measurement). the selftest proves the batched results are identical
+to the per-shard results and counts the round trips: two per step
+per rank versus four. at localhost scale the wall time does not move
+(round trips are microseconds there); the win is per-shard and grows
+with real network latency, which is why the proof counts round trips
+instead of asserting timings.
+
+os portability: the suite is proven on macos (python 3.14, torch
+2.15, apple mps) and on linux (debian container, python 3.11, torch
+2.7.1+cpu, go 1.19) — the selftest passes on both, taking its
+apple-gpu sections when mps exists and its cpu fallbacks otherwise.
+TC_NO_MPS=1 forces the fallbacks on a mac, so the cpu paths are
+provable anywhere. the go worker binary is built per platform
+(optimizer_worker-darwin-arm64, optimizer_worker-linux-arm64), so a
+checkout shared across OSes never execs the wrong build. python
+3.11 is the floor: the code avoids 3.12+ f-string nesting. ssh
+staging (host = alias, transport = "ssh") is implemented but not
+proven here — this machine runs no sshd; treat it as untested until
+run against a real second box.
+
+cp mode (mode = "cp"): context parallelism. the sequence is sharded
+across ranks — each rank owns a contiguous token slice — and the
+parameters stay replicated. causal attention makes this cheap: a
+rank's queries only ever attend to the keys and values of earlier
+ranks (a prefix, never the future), so each rank broadcasts its
+rope'd k/v slice once per layer and concatenates the prefix it is
+entitled to, with an explicit causal mask in global positions. the
+shifted lm loss crosses slice boundaries exactly once: each rank
+publishes its last normed hidden state to the next rank, which
+computes that boundary position's logit through its own lm_head.
+gradients mirror the forward — consumers reduce their k/v slice
+gradients back onto the owning rank, and those reductions must flow
+through the owner's own graph before reaching earlier layers (the
+selftest's three-rank case is what catches the naive version).
+
+cp spec:
+
+    mode = "cp"
+
+    [[cp_rank]]
+    device = "cpu"
+
+    [[cp_rank]]
+    device = "mps"
+
+the rank count must divide the sequence length (64).
+
 dp spec:
 
     [[node]]

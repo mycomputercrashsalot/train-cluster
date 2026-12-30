@@ -43,6 +43,7 @@ type frameHeader struct {
 	Protocol int             `json:"protocol"`
 	Shard    int             `json:"shard"`
 	Weight   float64         `json:"weight"`
+	Weights  []float64       `json:"weights"`
 	Lr       float64         `json:"lr"`
 	Wd       float64         `json:"wd"`
 	Step     int             `json:"step"`
@@ -227,6 +228,37 @@ func serve(conn net.Conn) {
 			}
 			writeFrame(w, map[string]interface{}{
 				"shards": ids, "step": stepCount}, out)
+		case "push_all":
+			// one round trip for every shard at once
+			ok2 := true
+			for k, sid := range hdr.Shards {
+				sh, found := shards[sid]
+				if !found {
+					writeFrame(w, map[string]interface{}{
+						"error": fmt.Sprintf(
+							"shard %d is not assigned to this "+
+								"worker", sid)}, nil)
+					ok2 = false
+					break
+				}
+				wk := hdr.Weights[k]
+				for i := range sh.acc {
+					sh.acc[i] += float32(wk) * tensors[k][i]
+				}
+				sh.wsum += wk
+			}
+			if ok2 {
+				writeFrame(w, map[string]interface{}{"ok": true},
+					nil)
+			}
+		case "params_all":
+			ids := sortedShardIDs()
+			var out [][]float32
+			for _, id := range ids {
+				out = append(out, shards[id].p)
+			}
+			writeFrame(w, map[string]interface{}{
+				"shards": ids}, out)
 		case "params":
 			ids := sortedShardIDs()
 			var out [][]float32
