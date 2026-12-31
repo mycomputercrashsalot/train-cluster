@@ -13,6 +13,15 @@ gradients through cpu for the gloo all-reduce. dgx spark and mac ultra
 are cuda/mps nodes, 5070 TI and 9070 XT are cuda/rocm, base m4 and m5
 pro are mps, intel macs are cpu.
 
+old gpus: the probe reports the card's name and compute capability, and
+the capability gate switches off what that card cannot run. below
+compute capability 8.0 tf32 and flash attention go (the math sdpa
+stays, fp32); a kepler-class potato — a GTX 760 is 3.0 — has no tensor
+cores, no bf16, no fp16, so plain fp32 matmuls are its whole path. it
+is not refused: its weight is the measured matmul time, so it gets the
+smallest batch share. a cuda node whose torch build has no nccl reports
+collective gloo and the whole job follows it there (cpu-staged).
+
 pipeline mode: stages, no collectives. the model's decoder layers split
 into consecutive stages on different devices, micro-batches flow
 through stage threads (stage s+1 computes micro-batch i while stage s

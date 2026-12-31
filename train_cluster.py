@@ -20,6 +20,16 @@ the all-reduced gradient is EXACTLY the gradient of the global-batch mean
 ranks compute on their GPU and stage gradients through cpu for the gloo
 all-reduce (gloo cannot all-reduce mps tensors).
 
+Old GPUs join too. The probe reports the card's name and compute
+capability, and the capability gate switches off what that card cannot
+run: below compute capability 8.0, tf32 and flash attention go (the
+math sdpa stays, fp32); a Kepler-class potato — a GTX 760 is 3.0 — has
+no tensor cores, no bf16, no fp16, so plain fp32 matmuls are its whole
+path. It is not refused: its weight is the measured matmul time, so it
+gets the smallest batch share. A cuda node whose torch build has no
+nccl reports collective gloo and the whole job follows it there
+(cpu-staged).
+
 What this is not, said plainly:
 
   - phones and iPads cannot join. iOS/iPadOS has no Python/torch runtime
@@ -240,7 +250,8 @@ def validate_node(node: dict) -> dict:
     the feature, not a failure."""
     backend = node["backend"]
     result = {"node": node, "eligible": False, "reason": "",
-              "collective": None, "capacity_ms": None}
+              "collective": None, "capacity_ms": None,
+              "gpu": None, "cc": None}
 
     if backend == "ios":
         result["reason"] = ("ios/ipados has no python/torch runtime and no "
@@ -273,10 +284,27 @@ def validate_node(node: dict) -> dict:
             info = _json.loads(out.strip().splitlines()[-1])
             result["collective"] = info["collective"]
             result["capacity_ms"] = info["capacity_ms"]
+            result["gpu"] = info.get("gpu")
+            result["cc"] = info.get("cc")
         except (ValueError, KeyError, IndexError):
             result["eligible"] = False
             result["reason"] = f"probe output not parseable: {out[-200:]!r}"
     return result
+
+
+def _node_desc(v) -> str:
+    """One line for a validated node: backend, collective, measured
+    matmul speed, and the GPU's name and compute capability when the
+    probe reported them (a legacy cuda card says which potato it is)."""
+    s = (f"{v['node']['backend']}, collective {v['collective']}, "
+         f"{v['capacity_ms']:.1f}ms matmul")
+    if v.get("gpu"):
+        s += f", {v['gpu']}"
+    if v.get("cc"):
+        s += f" cc {v['cc'][0]}.{v['cc'][1]}"
+        if not _cuda_capability(v["cc"])["tf32"]:
+            s += " (legacy: fp32 only)"
+    return s
 
 
 def _probe_script(backend: str) -> str:
@@ -310,10 +338,15 @@ def _probe_script(backend: str) -> str:
         "device)'); sys.exit(1)\n"
         "import torch.distributed as dist\n"
         "if b in ('cuda', 'rocm'):\n"
-        "    coll = 'nccl' if dist.is_nccl_available() else None\n"
+        "    if dist.is_nccl_available():\n"
+        "        coll = 'nccl'\n"
+        "    elif dist.is_gloo_available():\n"
+        "        coll = 'gloo'  # old torch build without nccl: host-staged\n"
+        "    else:\n"
+        "        coll = None\n"
         "    if coll is None:\n"
-        "        print('nccl/rccl not available in this torch build'); "
-        "sys.exit(1)\n"
+        "        print('nccl/rccl and gloo both unavailable in this torch "
+        "build'); sys.exit(1)\n"
         "elif b == 'npu':\n"
         "    # torch_npu ships hccl with every build; reaching here means\n"
         "    # the npu device probe above already passed\n"
@@ -330,6 +363,13 @@ def _probe_script(backend: str) -> str:
         "    dev = 'npu'\n"
         "elif b == 'mps':\n"
         "    dev = 'mps'\n"
+        "gpu = cc = None\n"
+        "if b in ('cuda', 'rocm'):\n"
+        "    try:\n"
+        "        gpu = torch.cuda.get_device_name(0)\n"
+        "        cc = list(torch.cuda.get_device_capability(0))\n"
+        "    except Exception:\n"
+        "        pass\n"
         "a = torch.randn(1024, 1024, device=dev)\n"
         "w = torch.randn(1024, 1024, device=dev)\n"
         "for _ in range(3):\n"
@@ -350,7 +390,8 @@ def _probe_script(backend: str) -> str:
         "    c = a @ w\n"
         "_sync()\n"
         "ms = (time.perf_counter() - t0) * 100.0\n"
-        "print(json.dumps({'collective': coll, 'capacity_ms': ms}))\n"
+        "print(json.dumps({'collective': coll, 'capacity_ms': ms,\n"
+        "                  'gpu': gpu, 'cc': cc}))\n"
     )
 
 
@@ -1216,6 +1257,11 @@ def worker_main(args):
     )
     rank = dist.get_rank()
     device = _torch_device(args.node_backend)
+    if device == "cuda":
+        prof = _cuda_capability_policy()
+        if prof is not None and not prof["tf32"]:
+            log(f"cuda cc {prof['cc'][0]}.{prof['cc'][1]}: legacy gpu "
+                f"path — tf32 off, flash sdpa off, fp32 math only")
     if args.batch_sizes:
         batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
     else:
@@ -1332,6 +1378,35 @@ def _torch_device(node_backend: str) -> str:
 
 # ── launcher ─────────────────────────────────────────────────────────────────
 
+def _pick_dist_backend(workers):
+    """The collective a job runs on, from the validated workers: gloo
+    if any cpu node (mixed cpu+gpu jobs stage cuda tensors through
+    host, correct not fast), hccl for an all-ascend job, nccl for
+    cuda/rocm — except when a cuda node's probe reported collective
+    gloo: its torch build has no nccl (old / custom builds), and the
+    whole job then runs gloo, cpu-staged. npu cannot interop with
+    nccl ranks, so an npu+cuda/rocm mix is refused. Returns
+    (dist_backend, note)."""
+    backends = {w["node"]["backend"] for w in workers}
+    collectives = {w["collective"] for w in workers}
+    if "cpu" in backends:
+        note = ("mixed cpu+gpu job: gloo stages cuda tensors through "
+                "host — correct, not fast") if len(backends) > 1 else ""
+        return "gloo", note
+    if backends == {"npu"}:
+        return "hccl", ""
+    if "npu" in backends:
+        raise SystemExit("ERROR: npu nodes cannot share a collective with "
+                         "cuda/rocm nodes (hccl and nccl do not interop); "
+                         "split them into separate jobs or add cpu nodes "
+                         "to force gloo")
+    if "gloo" in collectives:
+        return "gloo", ("a cuda/rocm node has no nccl in its torch build — "
+                        "gloo stages cuda tensors through host — correct, "
+                        "not fast")
+    return "nccl", ""
+
+
 def launch(args):
     nodes, _ = parse_spec(args.spec)
     log(f"validating {len(nodes)} node(s) from {args.spec}")
@@ -1339,8 +1414,7 @@ def launch(args):
     for v in validated:
         name = v["node"]["host"]
         if v["eligible"]:
-            log(f"  {name}: ok ({v['node']['backend']}, collective "
-                f"{v['collective']}, {v['capacity_ms']:.1f}ms matmul)")
+            log(f"  {name}: ok ({_node_desc(v)})")
         else:
             log(f"  {name}: INELIGIBLE — {v['reason']}")
     workers = [v for v in validated if v["eligible"]]
@@ -1350,26 +1424,11 @@ def launch(args):
         log("note: one worker on one node — distributed overhead with no "
             "second rank to all-reduce against")
 
-    # collective choice: gloo if any cpu node (mixed cpu+gpu jobs run on
-    # gloo, which stages cuda tensors through host memory — correct, not
-    # fast); hccl for all-ascend jobs; nccl/rccl otherwise. npu cannot
-    # interop with nccl ranks, so an npu+cuda/rocm mix is refused.
-    backends = {w["node"]["backend"] for w in workers}
-    if "cpu" in backends:
-        dist_backend = "gloo"
-    elif backends == {"npu"}:
-        dist_backend = "hccl"
-    elif "npu" in backends:
-        raise SystemExit("ERROR: npu nodes cannot share a collective with "
-                         "cuda/rocm nodes (hccl and nccl do not interop); "
-                         "split them into separate jobs or add cpu nodes "
-                         "to force gloo")
-    else:
-        dist_backend = "nccl"
-    log(f"job backend: {dist_backend}"
-        + (" (mixed cpu+gpu job: gloo stages cuda tensors through host — "
-           "correct, not fast)" if "cpu" in backends and len(backends) > 1
-           else ""))
+    # the collective choice lives in _pick_dist_backend: gloo for cpu
+    # nodes (and a cuda node whose torch has no nccl), hccl for an
+    # all-ascend job, nccl otherwise.
+    dist_backend, note = _pick_dist_backend(workers)
+    log(f"job backend: {dist_backend}" + (f" ({note})" if note else ""))
 
     world_size = sum(w["node"]["world"] for w in workers)
 
@@ -1492,7 +1551,43 @@ def _check_stage_device(dev: str):
                                 and torch.backends.mps.is_available()):
         raise SystemExit(f"ERROR: stage device '{dev}': no apple gpu "
                          f"(mps) visible")
+    if d.type == "cuda":
+        _cuda_capability_policy(d.index)
     return d
+
+
+def _cuda_capability(cc):
+    """What a cuda device with this compute capability [major, minor]
+    can do. Ampere (8.0) is where tf32, bf16 and flash attention
+    start; mem-efficient attention from Maxwell (5.0). a Kepler-class
+    potato — a GTX 760 is 3.0 — has none of them: plain fp32 matmuls
+    through the math sdpa are its whole path."""
+    major = int(cc[0])
+    return {"cc": [major, int(cc[1])],
+            "tf32": major >= 8, "bf16": major >= 8,
+            "flash_sdpa": major >= 8,
+            "mem_efficient_sdpa": major >= 5}
+
+
+def _cuda_capability_policy(dev=None):
+    """Apply the capability gate to torch's cuda backends: a pre-Ampere
+    card gets the flags that keep it on kernels it can actually run
+    (tf32 off, flash attention off — the math sdpa remains, in fp32).
+    No-op with no cuda device. Returns the profile dict. The flags are
+    process-wide: a mixed-generation process gets the strictest one."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return None
+    prof = _cuda_capability(torch.cuda.get_device_capability(dev))
+    if not prof["tf32"]:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    if not prof["flash_sdpa"]:
+        torch.backends.cuda.enable_flash_sdp(False)
+    if not prof["mem_efficient_sdpa"]:
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+    return prof
 
 
 class Pipeline:
@@ -4696,6 +4791,75 @@ def self_test():
               "launch trains, an indivisible rank count is refused "
               "with the reason)")
 
+    # legacy cuda: capability-gated support for old gpu potatoes. a
+    # GTX 760 is compute capability 3.0 — no tf32, no bf16, no flash
+    # attention. the probe reports the name and capability, the gate
+    # turns the flags the card cannot use off, and a cuda node whose
+    # torch has no nccl joins the job through gloo (cpu-staged).
+    print("[selftest] legacy cuda: capability gate, probe fields, "
+          "gloo fallback")
+    p30 = _cuda_capability([3, 0])
+    assert (not p30["tf32"] and not p30["bf16"]
+            and not p30["flash_sdpa"]
+            and not p30["mem_efficient_sdpa"]), p30
+    p80 = _cuda_capability([8, 0])
+    assert (p80["tf32"] and p80["bf16"] and p80["flash_sdpa"]
+            and p80["mem_efficient_sdpa"]), p80
+
+    # the gate really flips the torch flags: a cc-3.0 stub in a child
+    # process (get_device_capability is the only patched function)
+    gate_src = (
+        "import torch, train_cluster as tc\n"
+        "torch.cuda.is_available = lambda: True\n"
+        "torch.cuda.get_device_capability = lambda dev=None: (3, 0)\n"
+        "p = tc._cuda_capability_policy()\n"
+        "assert p['cc'] == [3, 0] and p['tf32'] is False, p\n"
+        "assert torch.backends.cuda.matmul.allow_tf32 is False\n"
+        "assert torch.backends.cuda.flash_sdp_enabled() is False\n"
+        "assert torch.backends.cuda.mem_efficient_sdp_enabled() is False\n"
+        "assert torch.backends.cuda.math_sdp_enabled() is True\n"
+        "print('gate-ok')\n")
+    g30 = _sp.run([sys.executable, "-c", gate_src],
+                  cwd=os.path.dirname(os.path.abspath(__file__)),
+                  capture_output=True, text=True, timeout=120)
+    assert g30.returncode == 0 and "gate-ok" in g30.stdout, \
+        g30.stdout + g30.stderr
+
+    # a fabricated probe result (gpu name + cc) flows through
+    # validate_node's parse into the description and the backend pick
+    real_run_local = globals()["_run_local"]
+    globals()["_run_local"] = lambda script: (0, json.dumps({
+        "collective": "nccl", "capacity_ms": 12.0,
+        "gpu": "GeForce GTX 760", "cc": [3, 0]}) + "\n")
+    try:
+        vp = validate_node({"host": "potato", "transport": "local",
+                            "backend": "cuda", "world": 1,
+                            "dir": None, "weight": None})
+    finally:
+        globals()["_run_local"] = real_run_local
+    assert vp["eligible"] and vp["gpu"] == "GeForce GTX 760" \
+        and vp["cc"] == [3, 0], vp
+    desc = _node_desc(vp)
+    assert "GeForce GTX 760" in desc and "legacy" in desc, desc
+
+    def _w(b_, coll_):
+        return {"node": {"backend": b_}, "collective": coll_}
+
+    assert _pick_dist_backend([_w("cuda", "nccl")])[0] == "nccl"
+    assert _pick_dist_backend([_w("cuda", "gloo")])[0] == "gloo"
+    assert _pick_dist_backend([_w("cuda", "nccl"),
+                               _w("cuda", "gloo")])[0] == "gloo"
+    assert _pick_dist_backend([_w("cpu", "gloo"),
+                               _w("cuda", "nccl")])[0] == "gloo"
+    assert _pick_dist_backend([_w("npu", "hccl")])[0] == "hccl"
+    try:
+        _pick_dist_backend([_w("npu", "hccl"), _w("cuda", "nccl")])
+        raise AssertionError("npu + cuda must be refused")
+    except SystemExit:
+        pass
+    print("  OK (legacy cuda: cc 3.0 -> name+capability reported, gate "
+          "turns tf32/flash sdpa off, a no-nccl cuda node joins via gloo)")
+
     print("[selftest] all pass")
 
 
@@ -4828,8 +4992,7 @@ def main():
         for v in (validate_node(n) for n in nodes):
             name = v["node"]["host"]
             if v["eligible"]:
-                log(f"{name}: eligible ({v['node']['backend']}, collective "
-                    f"{v['collective']})")
+                log(f"{name}: eligible ({_node_desc(v)})")
             else:
                 log(f"{name}: INELIGIBLE — {v['reason']}")
         return
